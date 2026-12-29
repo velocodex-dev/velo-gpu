@@ -9,7 +9,7 @@ libraries are loaded at runtime with `@dlopen`.
 Velocodex **0.3.0 Alpha or newer**.
 
 ## Installation
-
+velocodex add velo-gpu
 ```toml
 # your project's velo.toml
 [dependencies]
