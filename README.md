@@ -64,9 +64,12 @@ wasm, so GPU logic is testable with no hardware and no window.
   `gpu_validate_texture` check a description before any device sees
   it; `gpu_align_up`, `gpu_row_pitch` and `gpu_copy_pitch` carry the
   layout arithmetic.
-- **Handles**: `handle_is_null` tests a resource handle. Releasing
-  the same handle twice, or using one after release, is an error
-  value you can check, never a silent alias.
+- **Handles**: a handle is one packed `Int` (slot, generation and
+  epoch in a single value, so creating one never allocates).
+  `handle_is_null` tests it; `handle_slot`, `handle_gen` and
+  `handle_epoch` read the parts back. Releasing the same handle
+  twice, or using one after release, is an error value you can
+  check, never a silent alias.
 - **Leases, frame ring, cache**: `lease_new`, `ring_new` and
   `cache_new` track resources across frames, lock each frame slot
   to its fence, and cache by an explicit byte budget.
@@ -75,7 +78,9 @@ wasm, so GPU logic is testable with no hardware and no window.
   the encoder (`sim_begin_encoder`, `sim_begin_render`, `sim_draw`,
   `sim_end_render`, `sim_finish`, `sim_submit`) and exact fences
   (`sim_poll_fence`, `sim_complete_fence`). `sim_fail_next` and
-  `sim_lose_device` exercise failure paths in tests.
+  `sim_lose_device` exercise failure paths in tests. The sim trace
+  is a bounded ring of the most recent operations, so a long run
+  never grows it.
 - **Errors**: `gpu_err_name` names every error value.
 
 ## pkg:velo-gpu/vulkan

@@ -170,17 +170,27 @@ dfn gpu_validate_texture(d: TextureDesc) -> Int:
 // ---- generational handles ----
 // Velocodex has no linear types (yet), so handles are validated at
 // runtime, fail-closed: a stale generation or a double release is an
-// error value, never a silent alias of a recycled slot.
-struct Handle:
-    slot: Int
-    gen: Int
-    epoch: Int
+// error value, never a silent alias of a recycled slot. A handle is
+// a packed Int (slot | gen<<21 | epoch<<42), not a struct:
+// constructing a struct per create escapes arena reclaim and leaks
+// in a long-running app (measured native and wasm).
+dfn _handle_pack(slot: Int, gen: Int, epoch: Int) -> Int:
+    return (slot & 2097151) | ((gen & 2097151) << 21) | ((epoch & 2097151) << 42)
 
-dfn handle_null() -> Handle:
-    return Handle(0 - 1, 0, 0)
+dfn handle_slot(h: Int) -> Int:
+    return h & 2097151
 
-dfn handle_is_null(h: Handle) -> Bool:
-    return h.slot < 0
+dfn handle_gen(h: Int) -> Int:
+    return (h >> 21) & 2097151
+
+dfn handle_epoch(h: Int) -> Int:
+    return (h >> 42) & 2097151
+
+dfn handle_null() -> Int:
+    return 0 - 1
+
+dfn handle_is_null(h: Int) -> Bool:
+    return h < 0
 
 struct LeaseTracker:
     gens: [Int]
@@ -191,31 +201,31 @@ struct LeaseTracker:
 dfn lease_new(epoch: Int) -> LeaseTracker:
     return LeaseTracker(make_array(0, 0), make_array(0, false), epoch, 0)
 
-dfn lease_acquire(t: LeaseTracker) -> Handle:
+dfn lease_acquire(t: LeaseTracker) -> Int:
     var i = 0
     while i < len(t.gens):
         if not t.live[i]:
             t.live[i] = true
             t.live_count = t.live_count + 1
-            return Handle(i, t.gens[i], t.epoch)
+            return _handle_pack(i, t.gens[i], t.epoch)
         i = i + 1
     push(t.gens, 1)
     push(t.live, true)
     t.live_count = t.live_count + 1
-    return Handle(len(t.gens) - 1, 1, t.epoch)
+    return _handle_pack(len(t.gens) - 1, 1, t.epoch)
 
-dfn lease_valid(t: LeaseTracker, h: Handle) -> Bool:
-    if h.slot < 0 or h.slot >= len(t.gens):
+dfn lease_valid(t: LeaseTracker, h: Int) -> Bool:
+    if h < 0 or handle_slot(h) >= len(t.gens):
         return false
-    if h.epoch != t.epoch:
+    if handle_epoch(h) != (t.epoch & 2097151):
         return false
-    return t.live[h.slot] and t.gens[h.slot] == h.gen
+    return t.live[handle_slot(h)] and (t.gens[handle_slot(h)] & 2097151) == handle_gen(h)
 
-dfn lease_release(t: LeaseTracker, h: Handle) -> Int:
+dfn lease_release(t: LeaseTracker, h: Int) -> Int:
     if not lease_valid(t, h):
         return ERR_INVALID_HANDLE
-    t.live[h.slot] = false
-    t.gens[h.slot] = t.gens[h.slot] + 1
+    t.live[handle_slot(h)] = false
+    t.gens[handle_slot(h)] = t.gens[handle_slot(h)] + 1
     t.live_count = t.live_count - 1
     return ERR_NONE
 
@@ -265,17 +275,16 @@ dfn _cache_find(c: LruCache, key: Int) -> Int:
     return 0 - 1
 
 dfn _cache_remove_at(c: LruCache, i: Int) -> Unit:
+    // In place: reallocating both arrays per eviction/get leaks
+    // under sustained cache traffic.
     c.used = c.used - c.sizes[i]
-    var nk = make_array(0, 0)
-    var ns = make_array(0, 0)
-    var j = 0
-    while j < len(c.keys):
-        if j != i:
-            push(nk, c.keys[j])
-            push(ns, c.sizes[j])
+    var j = i
+    while j + 1 < len(c.keys):
+        c.keys[j] = c.keys[j + 1]
+        c.sizes[j] = c.sizes[j + 1]
         j = j + 1
-    c.keys = nk
-    c.sizes = ns
+    pop(c.keys)
+    pop(c.sizes)
 
 // Returns how many entries were evicted to make room, or -1 when the
 // entry can never fit the budget.
@@ -329,9 +338,20 @@ struct SimGpu:
     fail_next: Int
     lost: Bool
     trace: [Str]
+    trace_cursor: Int
 
 dfn sim_new() -> SimGpu:
-    return SimGpu(lease_new(1), make_array(0, 0), make_array(0, 0), ENC_IDLE, 0, 0, 0, ERR_NONE, ERR_NONE, false, make_array(0, ""))
+    return SimGpu(lease_new(1), make_array(0, 0), make_array(0, 0), ENC_IDLE, 0, 0, 0, ERR_NONE, ERR_NONE, false, make_array(0, ""), 0)
+
+// Bounded recent-ops trace: an unbounded trace grows by one
+// string per sim op forever (measured 140 MB at 200k frames).
+// After 4096 entries the oldest slot is overwritten in rotation.
+dfn _sim_trace(d: SimGpu, s: Str) -> Unit:
+    if len(d.trace) < 4096:
+        push(d.trace, s)
+    else:
+        d.trace[d.trace_cursor] = s
+        d.trace_cursor = (d.trace_cursor + 1) % 4096
 
 dfn _sim_gate(d: SimGpu) -> Int:
     if d.lost:
@@ -349,18 +369,18 @@ dfn sim_fail_next(d: SimGpu, e: Int) -> Unit:
 
 dfn sim_lose_device(d: SimGpu) -> Unit:
     d.lost = true
-    push(d.trace, "device-lost")
+    _sim_trace(d, "device-lost")
 
-dfn _sim_alloc(d: SimGpu, kind: Int, size: Int) -> Handle:
+dfn _sim_alloc(d: SimGpu, kind: Int, size: Int) -> Int:
     var h = lease_acquire(d.leases)
-    while len(d.kinds) <= h.slot:
+    while len(d.kinds) <= handle_slot(h):
         push(d.kinds, 0)
         push(d.sizes, 0)
-    d.kinds[h.slot] = kind
-    d.sizes[h.slot] = size
+    d.kinds[handle_slot(h)] = kind
+    d.sizes[handle_slot(h)] = size
     return h
 
-dfn sim_create_buffer(d: SimGpu, size: Int, usage: Int, memory: Int) -> Handle:
+dfn sim_create_buffer(d: SimGpu, size: Int, usage: Int, memory: Int) -> Int:
     var e = gpu_validate_buffer(size, usage, memory)
     if e != ERR_NONE:
         d.last_error = e
@@ -369,11 +389,11 @@ dfn sim_create_buffer(d: SimGpu, size: Int, usage: Int, memory: Int) -> Handle:
     if e != ERR_NONE:
         return handle_null()
     var h = _sim_alloc(d, RES_BUFFER, size)
-    push(d.trace, "create-buffer " + str(size))
+    _sim_trace(d, "create-buffer")
     d.last_error = ERR_NONE
     return h
 
-dfn sim_create_texture(d: SimGpu, desc: TextureDesc) -> Handle:
+dfn sim_create_texture(d: SimGpu, desc: TextureDesc) -> Int:
     var e = gpu_validate_texture(desc)
     if e != ERR_NONE:
         d.last_error = e
@@ -382,14 +402,14 @@ dfn sim_create_texture(d: SimGpu, desc: TextureDesc) -> Handle:
     if e != ERR_NONE:
         return handle_null()
     var h = _sim_alloc(d, RES_TEXTURE, desc.width * desc.height * fmt_bytes_per_pixel(desc.format))
-    push(d.trace, "create-texture " + str(desc.width) + "x" + str(desc.height))
+    _sim_trace(d, "create-texture")
     d.last_error = ERR_NONE
     return h
 
-dfn sim_destroy(d: SimGpu, h: Handle) -> Int:
+dfn sim_destroy(d: SimGpu, h: Int) -> Int:
     var e = lease_release(d.leases, h)
     if e == ERR_NONE:
-        push(d.trace, "destroy " + str(h.slot))
+        _sim_trace(d, "destroy")
     d.last_error = e
     return e
 
@@ -402,19 +422,19 @@ dfn sim_begin_encoder(d: SimGpu) -> Int:
         return ERR_ENCODER_FAILED
     d.enc = ENC_RECORDING
     d.draw_calls = 0
-    push(d.trace, "begin-encoder")
+    _sim_trace(d, "begin-encoder")
     d.last_error = ERR_NONE
     return ERR_NONE
 
-dfn sim_begin_render(d: SimGpu, target: Handle) -> Int:
+dfn sim_begin_render(d: SimGpu, target: Int) -> Int:
     if d.enc != ENC_RECORDING:
         d.last_error = ERR_ENCODER_FAILED
         return ERR_ENCODER_FAILED
-    if not lease_valid(d.leases, target) or d.kinds[target.slot] != RES_TEXTURE:
+    if not lease_valid(d.leases, target) or d.kinds[handle_slot(target)] != RES_TEXTURE:
         d.last_error = ERR_INVALID_HANDLE
         return ERR_INVALID_HANDLE
     d.enc = ENC_RENDER
-    push(d.trace, "begin-render")
+    _sim_trace(d, "begin-render")
     d.last_error = ERR_NONE
     return ERR_NONE
 
@@ -426,7 +446,7 @@ dfn sim_draw(d: SimGpu, vertices: Int) -> Int:
         d.last_error = ERR_INVALID_DESC
         return ERR_INVALID_DESC
     d.draw_calls = d.draw_calls + 1
-    push(d.trace, "draw " + str(vertices))
+    _sim_trace(d, "draw")
     d.last_error = ERR_NONE
     return ERR_NONE
 
@@ -435,7 +455,7 @@ dfn sim_end_render(d: SimGpu) -> Int:
         d.last_error = ERR_ENCODER_FAILED
         return ERR_ENCODER_FAILED
     d.enc = ENC_RECORDING
-    push(d.trace, "end-render")
+    _sim_trace(d, "end-render")
     d.last_error = ERR_NONE
     return ERR_NONE
 
@@ -445,7 +465,7 @@ dfn sim_finish(d: SimGpu) -> Int:
         d.last_error = ERR_ENCODER_FAILED
         return 0
     d.enc = ENC_FINISHED
-    push(d.trace, "finish draws=" + str(d.draw_calls))
+    _sim_trace(d, "finish")
     d.last_error = ERR_NONE
     return 1
 
@@ -454,7 +474,7 @@ dfn sim_discard_encoder(d: SimGpu) -> Int:
         d.last_error = ERR_ENCODER_FAILED
         return ERR_ENCODER_FAILED
     d.enc = ENC_IDLE
-    push(d.trace, "discard-encoder")
+    _sim_trace(d, "discard-encoder")
     d.last_error = ERR_NONE
     return ERR_NONE
 
@@ -468,7 +488,7 @@ dfn sim_submit(d: SimGpu, cmd: Int) -> Int:
         return 0
     d.enc = ENC_IDLE
     d.fence_serial = d.fence_serial + 1
-    push(d.trace, "submit fence=" + str(d.fence_serial))
+    _sim_trace(d, "submit")
     d.last_error = ERR_NONE
     return d.fence_serial
 
@@ -481,4 +501,4 @@ dfn sim_poll_fence(d: SimGpu, fence: Int) -> Bool:
 dfn sim_complete_fence(d: SimGpu, fence: Int) -> Unit:
     if fence > d.completed_fence:
         d.completed_fence = fence
-    push(d.trace, "complete fence=" + str(fence))
+    _sim_trace(d, "complete")

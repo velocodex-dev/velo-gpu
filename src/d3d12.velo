@@ -1237,7 +1237,9 @@ dfn _d12_quad_upload(sc: D3d12Swapchain, instances: [Float], count: Int) -> Bool
         sc.quad_vb = _d12_r64(out, 0)
         sc.quad_capacity = capacity
     sc.last_stage = "ResourceMap[8]"
-    var mapped_out = _d12_zero(8)
+    var mapped_out: Ptr
+    [unlock-memory-partial]:
+        mapped_out = @pfrombits(sc.scratch_slot)
     var hr2 = 0
     [unlock-memory-partial]:
         hr2 = @call_ptr(@pfrombits(_d12_vt(sc.quad_vb, 8)), sc.quad_vb, 0, 0, mapped_out)
@@ -1804,7 +1806,9 @@ dfn _d12_glyph_upload(sc: D3d12Swapchain, instances: [Float], count: Int) -> Boo
             _d12_release(sc.glyph_vb)
         sc.glyph_vb = _d12_r64(out, 0)
         sc.glyph_capacity = capacity
-    var mapped_out = _d12_zero(8)
+    var mapped_out: Ptr
+    [unlock-memory-partial]:
+        mapped_out = @pfrombits(sc.scratch_slot)
     var hr2 = 0
     [unlock-memory-partial]:
         hr2 = @call_ptr(@pfrombits(_d12_vt(sc.glyph_vb, 8)), sc.glyph_vb, 0, 0, mapped_out)
@@ -2048,7 +2052,9 @@ dfn _d12_image_vb_upload(sc: D3d12Swapchain, instances: [Float], count: Int) -> 
             _d12_release(sc.image_vb)
         sc.image_vb = _d12_r64(out, 0)
         sc.image_capacity = capacity
-    var mapped_out = _d12_zero(8)
+    var mapped_out: Ptr
+    [unlock-memory-partial]:
+        mapped_out = @pfrombits(sc.scratch_slot)
     var hr2 = 0
     [unlock-memory-partial]:
         hr2 = @call_ptr(@pfrombits(_d12_vt(sc.image_vb, 8)), sc.image_vb, 0, 0, mapped_out)
@@ -2155,7 +2161,9 @@ dfn _d12_present_quads_glyphs_image(sc: D3d12Swapchain, bg_r: Float, bg_g: Float
             @call_ptr(@pfrombits(_d12_vt(sc.list, 44)), sc.list, 0, 1, @pfrombits(sc.quad_vb_view))
             @call_ptr(@pfrombits(_d12_vt(sc.list, 12)), sc.list, 6, quad_count, 0, 0)
     if glyph_count > 0:
-        var heap_slot = _d12_zero(8)
+        var heap_slot: Ptr
+        [unlock-memory-partial]:
+            heap_slot = @pfrombits(sc.scratch_slot)
         _d12_w64(heap_slot, 0, sc.glyph_heap)
         [unlock-memory-partial]:
             @call_ptr(@pfrombits(_d12_vt(sc.list, 25)), sc.list, sc.glyph_pso)
@@ -2169,7 +2177,9 @@ dfn _d12_present_quads_glyphs_image(sc: D3d12Swapchain, bg_r: Float, bg_g: Float
             @call_ptr(@pfrombits(_d12_vt(sc.list, 44)), sc.list, 0, 1, @pfrombits(sc.glyph_vb_view))
             @call_ptr(@pfrombits(_d12_vt(sc.list, 12)), sc.list, 6, glyph_count, 0, 0)
     if image_count > 0:
-        var heap_slot2 = _d12_zero(8)
+        var heap_slot2: Ptr
+        [unlock-memory-partial]:
+            heap_slot2 = @pfrombits(sc.scratch_slot)
         _d12_w64(heap_slot2, 0, sc.glyph_heap)
         [unlock-memory-partial]:
             @call_ptr(@pfrombits(_d12_vt(sc.list, 25)), sc.list, sc.glyph_pso)

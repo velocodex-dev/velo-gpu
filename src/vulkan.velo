@@ -67,11 +67,29 @@ struct VkGpu:
     surface: Int
     s_destroy_surface: Int
 
+// Bump scratch for per-call Vulkan structs: @alloc per struct
+// escapes arena reclaim and leaks when one-shot calls loop
+// (~2.5 KB/call measured). Entry points reset the bump; nested
+// helper allocations carve forward and stay live for the call.
+var _vk_scratch = @alloc(262144)
+var _vk_scratch_off = 0
+
+dfn vk_h_scratch_reset() -> Unit:
+    _vk_scratch_off = 0
+
 dfn _vk_zero(n: Int) -> Ptr:
-    var p = @alloc(n)
+    var need = (n + 15) / 16 * 16
+    if _vk_scratch_off + need > 262144:
+        var p = @alloc(n)
+        [unlock-memory-partial]:
+            @memset(p, 0, n)
+        return p
+    var out = @alloc(0)
     [unlock-memory-partial]:
-        @memset(p, 0, n)
-    return p
+        out = @pfrombits(@pbits(_vk_scratch) + _vk_scratch_off)
+        @memset(out, 0, n)
+    _vk_scratch_off = _vk_scratch_off + need
+    return out
 
 dfn _w32(p: Ptr, off: Int, v: Int) -> Unit:
     [unlock-memory-partial]:
@@ -401,13 +419,12 @@ dfn _vk_alloc(d: VkGpu, size: Int, type_index: Int) -> Int:
 // memory, view, render pass, framebuffer, command buffer, fence,
 // submit, wait, copy, map — no sim anywhere.
 dfn vk_clear_readback(d: VkGpu, width: Int, height: Int, r: Float, g: Float, b: Float) -> Int:
+    vk_h_scratch_reset()
     if d.device == 0:
         d.last_error = ERR_NO_DEVICE
         return 0 - 1
-    var desc = TextureDesc(width, height, FMT_RGBA8_UNORM, 1, 1, TEX_RENDER | TEX_COPY_SRC)
-    var ve = gpu_validate_texture(desc)
-    if ve != ERR_NONE:
-        d.last_error = ve
+    if width <= 0 or height <= 0:
+        d.last_error = ERR_INVALID_DESC
         return 0 - 1
     var out = _vk_zero(8)
     var rc = 0

@@ -64,6 +64,7 @@ dfn vk_shader_module(d: VkGpu, sym: Int, words: [Int]) -> Int:
 // (r | g<<8 | b<<16 | a<<24). Empty array + last_error on failure
 // (fail-closed, never a panic on the contract surface).
 dfn vk_draw_quads(d: VkGpu, width: Int, height: Int, bg_r: Float, bg_g: Float, bg_b: Float, instances: [Float], count: Int) -> [Int]:
+    vk_h_scratch_reset()
     // Stash clear color in heap memory up front: Float parameters
     // are not reliably preserved across the many FFI calls below.
     var clear_stash = vk_h_zero(16)

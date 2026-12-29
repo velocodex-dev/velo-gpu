@@ -33,7 +33,7 @@ check(lease_valid(leases, h1), "handle live")
 check(lease_release(leases, h1) == ERR_NONE, "release ok")
 check(lease_release(leases, h1) == ERR_INVALID_HANDLE, "double release rejected")
 var h2 = lease_acquire(leases)
-check(h2.slot == h1.slot and h2.gen != h1.gen, "slot recycled with new gen")
+check(handle_slot(h2) == handle_slot(h1) and handle_gen(h2) != handle_gen(h1), "slot recycled with new gen")
 check(not lease_valid(leases, h1), "stale handle invalid")
 check(leases.live_count == 1, "live count")
 

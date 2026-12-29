@@ -92,9 +92,38 @@ struct VkSwapchain:
     s_destroy_sem: Int
     s_reset_fences: Int
     s_reset_cmd: Int
+    s_bind_pipeline: Int
+    s_bind_vb: Int
+    s_bind_sets: Int
+    s_push: Int
+    s_draw: Int
+    s_viewport: Int
+    s_scissor: Int
+    scratch: Ptr
 
 dfn _sc_sym(sc: VkSwapchain, name: Str) -> Int:
     return vk_h_sym(sc.gpu.lib, name)
+
+// Per-frame struct scratch, carved once: present used to @alloc
+// ~20 small Vulkan structs per frame, which escapes arena
+// reclaim and leaks (~1 KB/frame measured on Lavapipe).
+dfn _sc_scratch(sc: VkSwapchain, off: Int) -> Ptr:
+    var bits = 0
+    [unlock-memory-partial]:
+        bits = @pbits(sc.scratch)
+    if bits == 0:
+        sc.scratch = vk_h_zero(2048)
+        [unlock-memory-partial]:
+            bits = @pbits(sc.scratch)
+    var out = @alloc(0)
+    [unlock-memory-partial]:
+        out = @pfrombits(bits + off)
+    return out
+
+dfn _sc_scratch_clear(sc: VkSwapchain) -> Unit:
+    var base = _sc_scratch(sc, 0)
+    [unlock-memory-partial]:
+        @memset(base, 0, 2048)
 
 // An empty (closed) swapchain handle: device == 0, present
 // fails closed. Hosts use it as the not-open value.
@@ -103,7 +132,7 @@ dfn vk_swapchain_empty() -> VkSwapchain:
 
 dfn _sc_empty() -> VkSwapchain:
     var g = vk_empty()
-    return VkSwapchain(g, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    return VkSwapchain(g, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, vk_h_zero(2048))
 
 // Query caps/formats/modes and (re)create swapchain + views +
 // framebuffers at the clamped extent. Render pass and pipeline are
@@ -394,7 +423,7 @@ dfn _sc_glyph_pipeline(sc: VkSwapchain) -> Bool:
     vk_h_w32(set_ai, 24, 1)
     [unlock-memory-partial]:
         vk_h_w64(set_ai, 32, @pbits(dsl_arr))
-    var set_arr = vk_h_zero(8)
+    var set_arr = _sc_scratch(sc, 216)
     [unlock-memory-partial]:
         rc = @call_ptr(@pfrombits(s_alloc_sets), d.device, set_ai, set_arr)
     if rc != 0:
@@ -709,6 +738,7 @@ dfn vk_swapchain_open_wayland(display: Int, surface: Int, width: Int, height: In
     return _sc_open_impl(display, surface, width, height, 2)
 
 dfn _sc_open_impl(display: Int, window: Int, width: Int, height: Int, surface_kind: Int) -> VkSwapchain:
+    vk_h_scratch_reset()
     var sc = _sc_empty()
     if display == 0 or window == 0 or width <= 0 or height <= 0:
         sc.gpu.last_error = ERR_INVALID_DESC
@@ -732,6 +762,13 @@ dfn _sc_open_impl(display: Int, window: Int, width: Int, height: Int, surface_ki
     sc.s_destroy_sem = _sc_sym(sc, "vkDestroySemaphore")
     sc.s_reset_fences = _sc_sym(sc, "vkResetFences")
     sc.s_reset_cmd = _sc_sym(sc, "vkResetCommandBuffer")
+    sc.s_bind_pipeline = _sc_sym(sc, "vkCmdBindPipeline")
+    sc.s_bind_vb = _sc_sym(sc, "vkCmdBindVertexBuffers")
+    sc.s_bind_sets = _sc_sym(sc, "vkCmdBindDescriptorSets")
+    sc.s_push = _sc_sym(sc, "vkCmdPushConstants")
+    sc.s_draw = _sc_sym(sc, "vkCmdDraw")
+    sc.s_viewport = _sc_sym(sc, "vkCmdSetViewport")
+    sc.s_scissor = _sc_sym(sc, "vkCmdSetScissor")
     if sc.s_create_sc == 0 or sc.s_acquire == 0 or sc.s_present == 0 or sc.s_caps == 0:
         d.last_error = ERR_NO_DEVICE
         return sc
@@ -764,7 +801,7 @@ dfn _sc_open_impl(display: Int, window: Int, width: Int, height: Int, surface_ki
     vk_h_w32(cbai, 0, 40)
     vk_h_w64(cbai, 16, sc.pool)
     vk_h_w32(cbai, 28, 1)
-    var cmd_arr = vk_h_zero(8)
+    var cmd_arr = _sc_scratch(sc, 240)
     [unlock-memory-partial]:
         rc = @call_ptr(@pfrombits(d.s_alloc_cmd_bufs), d.device, cbai, cmd_arr)
     sc.cmd = vk_h_r64(cmd_arr, 0)
@@ -879,7 +916,7 @@ dfn _sc_write_instances(sc: VkSwapchain, instances: [Float], count: Int, stride_
         mem2 = sc.glyph_vb_mem
     if lane == 2:
         mem2 = sc.image_vb_mem
-    var mapped = vk_h_zero(8)
+    var mapped = _sc_scratch(sc, 512)
     var rc2 = 0
     [unlock-memory-partial]:
         rc2 = @call_ptr(@pfrombits(d.s_map_mem), d.device, mem2, 0, count * stride_floats * 4, 0, mapped)
@@ -1026,7 +1063,7 @@ dfn _sc_upload_atlas(sc: VkSwapchain, atlas_alpha: [Int], atlas_w: Int, atlas_h:
     // one-time upload on the present command buffer + exact fence
     [unlock-memory-partial]:
         rc = @call_ptr(@pfrombits(sc.s_reset_cmd), sc.cmd, 0)
-    var cbbi = vk_h_zero(32)
+    var cbbi = _sc_scratch(sc, 32)
     vk_h_w32(cbbi, 0, 42)
     [unlock-memory-partial]:
         rc = @call_ptr(@pfrombits(d.s_begin_cmd), sc.cmd, cbbi)
@@ -1056,9 +1093,9 @@ dfn _sc_upload_atlas(sc: VkSwapchain, atlas_alpha: [Int], atlas_w: Int, atlas_h:
     [unlock-memory-partial]:
         @call_ptr(@pfrombits(s_barrier), sc.cmd, 4096, 128, 0, 0, 0, 0, 0, 1, barrier)
         rc = @call_ptr(@pfrombits(d.s_end_cmd), sc.cmd)
-    var cmd_arr = vk_h_zero(8)
+    var cmd_arr = _sc_scratch(sc, 240)
     vk_h_w64(cmd_arr, 0, sc.cmd)
-    var si = vk_h_zero(72)
+    var si = _sc_scratch(sc, 256)
     vk_h_w32(si, 0, 4)
     vk_h_w32(si, 40, 1)
     [unlock-memory-partial]:
@@ -1069,7 +1106,7 @@ dfn _sc_upload_atlas(sc: VkSwapchain, atlas_alpha: [Int], atlas_w: Int, atlas_h:
         sc.last_result = rc
         return false
     d.fence_serial = d.fence_serial + 1
-    var fence_arr = vk_h_zero(8)
+    var fence_arr = _sc_scratch(sc, 424)
     vk_h_w64(fence_arr, 0, sc.fence)
     [unlock-memory-partial]:
         rc = @call_ptr(@pfrombits(d.s_wait_fences), d.device, 1, fence_arr, 1, 0 - 1)
@@ -1213,7 +1250,7 @@ dfn _sc_upload_image(sc: VkSwapchain, image_pixels: [Int], image_w: Int, image_h
     // one-time upload on the present command buffer + exact fence
     [unlock-memory-partial]:
         rc = @call_ptr(@pfrombits(sc.s_reset_cmd), sc.cmd, 0)
-    var cbbi = vk_h_zero(32)
+    var cbbi = _sc_scratch(sc, 32)
     vk_h_w32(cbbi, 0, 42)
     [unlock-memory-partial]:
         rc = @call_ptr(@pfrombits(d.s_begin_cmd), sc.cmd, cbbi)
@@ -1243,9 +1280,9 @@ dfn _sc_upload_image(sc: VkSwapchain, image_pixels: [Int], image_w: Int, image_h
     [unlock-memory-partial]:
         @call_ptr(@pfrombits(s_barrier), sc.cmd, 4096, 128, 0, 0, 0, 0, 0, 1, barrier)
         rc = @call_ptr(@pfrombits(d.s_end_cmd), sc.cmd)
-    var cmd_arr = vk_h_zero(8)
+    var cmd_arr = _sc_scratch(sc, 240)
     vk_h_w64(cmd_arr, 0, sc.cmd)
-    var si = vk_h_zero(72)
+    var si = _sc_scratch(sc, 256)
     vk_h_w32(si, 0, 4)
     vk_h_w32(si, 40, 1)
     [unlock-memory-partial]:
@@ -1256,7 +1293,7 @@ dfn _sc_upload_image(sc: VkSwapchain, image_pixels: [Int], image_w: Int, image_h
         sc.last_result = rc
         return false
     d.fence_serial = d.fence_serial + 1
-    var fence_arr = vk_h_zero(8)
+    var fence_arr = _sc_scratch(sc, 424)
     vk_h_w64(fence_arr, 0, sc.fence)
     [unlock-memory-partial]:
         rc = @call_ptr(@pfrombits(d.s_wait_fences), d.device, 1, fence_arr, 1, 0 - 1)
@@ -1294,7 +1331,9 @@ dfn vk_swapchain_present_glyphs_image(sc: VkSwapchain, bg_r: Float, bg_g: Float,
     return _sc_present_impl(sc, bg_r, bg_g, bg_b, instances, count, glyph_instances, glyph_count, atlas_alpha, atlas_w, atlas_h, atlas_version, image_instances, image_count, image_pixels, image_w, image_h, image_version)
 
 dfn _sc_present_impl(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, instances: [Float], count: Int, glyph_instances: [Float], glyph_count: Int, atlas_alpha: [Int], atlas_w: Int, atlas_h: Int, atlas_version: Int, image_instances: [Float], image_count: Int, image_pixels: [Int], image_w: Int, image_h: Int, image_version: Int) -> Bool:
-    var clear_stash = vk_h_zero(16)
+    vk_h_scratch_reset()
+    _sc_scratch_clear(sc)
+    var clear_stash = _sc_scratch(sc, 0)
     [unlock-memory-partial]:
         @store_f32(clear_stash, vk_srgb_lin(bg_r))
         @store_f32(@pfrombits(@pbits(clear_stash) + 4), vk_srgb_lin(bg_g))
@@ -1329,16 +1368,16 @@ dfn _sc_present_impl(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, ins
         return false
     if image_count > 0 and not _sc_upload_image(sc, image_pixels, image_w, image_h, image_version):
         return false
-    var s_bind_pipeline = _sc_sym(sc, "vkCmdBindPipeline")
-    var s_bind_vb = _sc_sym(sc, "vkCmdBindVertexBuffers")
-    var s_bind_sets = _sc_sym(sc, "vkCmdBindDescriptorSets")
-    var s_push = _sc_sym(sc, "vkCmdPushConstants")
-    var s_draw = _sc_sym(sc, "vkCmdDraw")
-    var s_viewport = _sc_sym(sc, "vkCmdSetViewport")
-    var s_scissor = _sc_sym(sc, "vkCmdSetScissor")
+    var s_bind_pipeline = sc.s_bind_pipeline
+    var s_bind_vb = sc.s_bind_vb
+    var s_bind_sets = sc.s_bind_sets
+    var s_push = sc.s_push
+    var s_draw = sc.s_draw
+    var s_viewport = sc.s_viewport
+    var s_scissor = sc.s_scissor
     var attempt = 0
     while attempt < 2:
-        var idx_p = vk_h_zero(4)
+        var idx_p = _sc_scratch(sc, 16)
         var rc = 0
         [unlock-memory-partial]:
             rc = @call_ptr(@pfrombits(sc.s_acquire), d.device, sc.swapchain, 0 - 1, sc.acquire_sem, 0, idx_p)
@@ -1357,18 +1396,18 @@ dfn _sc_present_impl(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, ins
                 return false
             [unlock-memory-partial]:
                 rc = @call_ptr(@pfrombits(sc.s_reset_cmd), sc.cmd, 0)
-            var cbbi = vk_h_zero(32)
+            var cbbi = _sc_scratch(sc, 32)
             vk_h_w32(cbbi, 0, 42)
             [unlock-memory-partial]:
                 rc = @call_ptr(@pfrombits(d.s_begin_cmd), sc.cmd, cbbi)
-            var viewport = vk_h_zero(24)
+            var viewport = _sc_scratch(sc, 64)
             vk_h_wf32(viewport, 8, float(sc.width))
             vk_h_wf32(viewport, 12, float(sc.height))
             vk_h_wf32(viewport, 20, 1.0)
-            var scissor = vk_h_zero(16)
+            var scissor = _sc_scratch(sc, 96)
             vk_h_w32(scissor, 8, sc.width)
             vk_h_w32(scissor, 12, sc.height)
-            var rpbi = vk_h_zero(64)
+            var rpbi = _sc_scratch(sc, 128)
             vk_h_w32(rpbi, 0, 43)
             vk_h_w64(rpbi, 16, sc.render_pass)
             vk_h_w64(rpbi, 24, sc.framebuffers[idx])
@@ -1377,10 +1416,10 @@ dfn _sc_present_impl(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, ins
             vk_h_w32(rpbi, 48, 1)
             [unlock-memory-partial]:
                 vk_h_w64(rpbi, 56, @pbits(clear_stash))
-            var vb_arr = vk_h_zero(8)
+            var vb_arr = _sc_scratch(sc, 192)
             vk_h_w64(vb_arr, 0, sc.vbuffer)
-            var vb_off = vk_h_zero(8)
-            var push_data = vk_h_zero(8)
+            var vb_off = _sc_scratch(sc, 200)
+            var push_data = _sc_scratch(sc, 208)
             vk_h_wf32(push_data, 0, float(sc.width))
             vk_h_wf32(push_data, 4, float(sc.height))
             [unlock-memory-partial]:
@@ -1396,7 +1435,7 @@ dfn _sc_present_impl(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, ins
                     @call_ptr(@pfrombits(s_draw), sc.cmd, 6, count, 0, 0)
             if glyph_count > 0:
                 vk_h_w64(vb_arr, 0, sc.glyph_vbuffer)
-                var set_arr = vk_h_zero(8)
+                var set_arr = _sc_scratch(sc, 216)
                 vk_h_w64(set_arr, 0, sc.atlas_desc_set)
                 [unlock-memory-partial]:
                     @call_ptr(@pfrombits(s_bind_pipeline), sc.cmd, 0, sc.glyph_pipeline)
@@ -1406,7 +1445,7 @@ dfn _sc_present_impl(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, ins
                     @call_ptr(@pfrombits(s_draw), sc.cmd, 6, glyph_count, 0, 0)
             if image_count > 0:
                 vk_h_w64(vb_arr, 0, sc.image_vbuffer)
-                var iset_arr = vk_h_zero(8)
+                var iset_arr = _sc_scratch(sc, 216)
                 vk_h_w64(iset_arr, 0, sc.image_desc_set)
                 [unlock-memory-partial]:
                     @call_ptr(@pfrombits(s_bind_pipeline), sc.cmd, 0, sc.image_pipeline)
@@ -1417,15 +1456,15 @@ dfn _sc_present_impl(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, ins
             [unlock-memory-partial]:
                 @call_ptr(@pfrombits(d.s_cmd_end_rp), sc.cmd)
                 rc = @call_ptr(@pfrombits(d.s_end_cmd), sc.cmd)
-            var wait_sem = vk_h_zero(8)
+            var wait_sem = _sc_scratch(sc, 224)
             vk_h_w64(wait_sem, 0, sc.acquire_sem)
-            var wait_stage = vk_h_zero(4)
+            var wait_stage = _sc_scratch(sc, 232)
             vk_h_w32(wait_stage, 0, 1024)
-            var cmd_arr = vk_h_zero(8)
+            var cmd_arr = _sc_scratch(sc, 240)
             vk_h_w64(cmd_arr, 0, sc.cmd)
-            var signal_sem = vk_h_zero(8)
+            var signal_sem = _sc_scratch(sc, 248)
             vk_h_w64(signal_sem, 0, sc.render_sem)
-            var si = vk_h_zero(72)
+            var si = _sc_scratch(sc, 256)
             vk_h_w32(si, 0, 4)
             vk_h_w32(si, 16, 1)
             [unlock-memory-partial]:
@@ -1443,9 +1482,9 @@ dfn _sc_present_impl(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, ins
                 sc.last_result = rc
                 return false
             d.fence_serial = d.fence_serial + 1
-            var sc_arr = vk_h_zero(8)
+            var sc_arr = _sc_scratch(sc, 336)
             vk_h_w64(sc_arr, 0, sc.swapchain)
-            var pi = vk_h_zero(64)
+            var pi = _sc_scratch(sc, 352)
             vk_h_w32(pi, 0, 1000001001)
             vk_h_w32(pi, 16, 1)
             [unlock-memory-partial]:
@@ -1457,7 +1496,7 @@ dfn _sc_present_impl(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, ins
                 rc = @call_ptr(@pfrombits(sc.s_present), d.queue, pi)
             sc.last_result = rc
             // exact fence: frame fully done before the next reuse
-            var fence_arr = vk_h_zero(8)
+            var fence_arr = _sc_scratch(sc, 424)
             vk_h_w64(fence_arr, 0, sc.fence)
             [unlock-memory-partial]:
                 @call_ptr(@pfrombits(d.s_wait_fences), d.device, 1, fence_arr, 1, 0 - 1)
