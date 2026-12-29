@@ -1,0 +1,634 @@
+// velo-gpu WebGPU backend: real 3D in the browser, from pure Velo.
+//
+//     import "pkg:velo-gpu/webgpu"
+//
+//     var gpu = webgpu_open(960, 600, "Velocity 3D")
+//     var cube = webgpu_add_mesh(gpu, mesh_cube(1.0))
+//     webgpu_camera(gpu, 0.0, 2.0, 6.0, 0.0, 0.0, 0.0, 55.0)
+//     while webgpu_frame(gpu):
+//         var t = float(gpu.time_ms) / 1000.0
+//         webgpu_clear(gpu, 0.05, 0.07, 0.12)
+//         webgpu_draw_trs(gpu, cube, 0.0, 0.0, 0.0, t, t * 1.3, 0.0,
+//                         1.0, 1.0, 1.0, 0.31, 0.36, 1.0)
+//         if not webgpu_present(gpu):
+//             panic(gpu.error)
+//     webgpu_close(gpu)
+//
+// Compile for wasm32 and run in a Web Worker: this module owns
+// the whole scene — meshes, matrices, camera, animation, draw
+// list — and presents each frame as one binary packet ("VG3D")
+// on WASI stdout. The browser page is a thin presenter: it owns
+// the WebGPU device, depth buffer and WGSL pipeline, uploads
+// each mesh once, and draws the packet's draw list with one
+// instanced-style pass (one draw call per item, shared pipeline).
+// Input comes back one line per frame on WASI stdin, which is
+// also the frame pacing. The package itself stays pure Velo:
+// no JS, no WGSL strings, no host imports in the library.
+//
+// Meshes are generated here (cube, sphere, torus, cone, plane)
+// with positions and normals; bring your own with mesh_new.
+// Matrices are column-major [Float] of 16, WebGPU clip space
+// (z in 0..1). Lighting is one directional light with specular,
+// computed in the presenter's shader from the model matrix and
+// color each draw carries.
+//
+// Off wasm32 there is no browser host, so webgpu_open fails
+// cleanly with ok=false — the same source still builds and the
+// mesh/matrix half is testable everywhere. For native windows
+// use the Vulkan (Linux) or D3D12 (Windows) backends.
+
+import "std:math"
+
+// ---- matrices (column-major, WebGPU clip space) ----
+
+struct Mat4:
+    m: [Float]
+
+dfn mat_identity() -> Mat4:
+    return Mat4([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+
+dfn _mat_mul_data(a: Mat4, b: Mat4) -> [Float]:
+    var out = make_array(16, 0.0)
+    var c = 0
+    while c < 4:
+        var r = 0
+        while r < 4:
+            var s = 0.0
+            var k = 0
+            while k < 4:
+                s = s + a.m[k * 4 + r] * b.m[c * 4 + k]
+                k = k + 1
+            out[c * 4 + r] = s
+            r = r + 1
+        c = c + 1
+    return out
+
+dfn mat_mul(a: Mat4, b: Mat4) -> Mat4:
+    return Mat4(_mat_mul_data(a, b))
+
+dfn mat_translate(x: Float, y: Float, z: Float) -> Mat4:
+    var m = mat_identity()
+    m.m[12] = x
+    m.m[13] = y
+    m.m[14] = z
+    return m
+
+dfn mat_scale(x: Float, y: Float, z: Float) -> Mat4:
+    var m = mat_identity()
+    m.m[0] = x
+    m.m[5] = y
+    m.m[10] = z
+    return m
+
+dfn mat_rotate_x(a: Float) -> Mat4:
+    var m = mat_identity()
+    var c = cos(a)
+    var s = sin(a)
+    m.m[5] = c
+    m.m[6] = s
+    m.m[9] = 0.0 - s
+    m.m[10] = c
+    return m
+
+dfn mat_rotate_y(a: Float) -> Mat4:
+    var m = mat_identity()
+    var c = cos(a)
+    var s = sin(a)
+    m.m[0] = c
+    m.m[2] = 0.0 - s
+    m.m[8] = s
+    m.m[10] = c
+    return m
+
+dfn mat_rotate_z(a: Float) -> Mat4:
+    var m = mat_identity()
+    var c = cos(a)
+    var s = sin(a)
+    m.m[0] = c
+    m.m[1] = s
+    m.m[4] = 0.0 - s
+    m.m[5] = c
+    return m
+
+// Translate * rotate Y * rotate X * rotate Z * scale.
+dfn mat_trs(x: Float, y: Float, z: Float, rx: Float, ry: Float, rz: Float, sx: Float, sy: Float, sz: Float) -> Mat4:
+    var m = mat_translate(x, y, z)
+    m = mat_mul(m, mat_rotate_y(ry))
+    m = mat_mul(m, mat_rotate_x(rx))
+    m = mat_mul(m, mat_rotate_z(rz))
+    m = mat_mul(m, mat_scale(sx, sy, sz))
+    return m
+
+// Perspective projection, WebGPU clip z in 0..1, y up.
+dfn mat_perspective(fov_deg: Float, aspect: Float, near: Float, far: Float) -> Mat4:
+    var f = 1.0 / tan(fov_deg * 3.14159265358979 / 360.0)
+    var m = Mat4([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    m.m[0] = f / aspect
+    m.m[5] = f
+    m.m[10] = far / (near - far)
+    m.m[11] = 0.0 - 1.0
+    m.m[14] = far * near / (near - far)
+    return m
+
+dfn _norm3(x: Float, y: Float, z: Float) -> [Float]:
+    var l = sqrt(x * x + y * y + z * z)
+    if l < 0.000001:
+        return [0.0, 0.0, 1.0]
+    return [x / l, y / l, z / l]
+
+// Right-handed look-at view matrix.
+dfn mat_look_at(ex: Float, ey: Float, ez: Float, tx: Float, ty: Float, tz: Float, ux: Float, uy: Float, uz: Float) -> Mat4:
+    var f = _norm3(tx - ex, ty - ey, tz - ez)
+    var s = _norm3(f[1] * uz - f[2] * uy, f[2] * ux - f[0] * uz, f[0] * uy - f[1] * ux)
+    var u = [s[1] * f[2] - s[2] * f[1], s[2] * f[0] - s[0] * f[2], s[0] * f[1] - s[1] * f[0]]
+    var m = mat_identity()
+    m.m[0] = s[0]
+    m.m[4] = s[1]
+    m.m[8] = s[2]
+    m.m[1] = u[0]
+    m.m[5] = u[1]
+    m.m[9] = u[2]
+    m.m[2] = 0.0 - f[0]
+    m.m[6] = 0.0 - f[1]
+    m.m[10] = 0.0 - f[2]
+    m.m[12] = 0.0 - (s[0] * ex + s[1] * ey + s[2] * ez)
+    m.m[13] = 0.0 - (u[0] * ex + u[1] * ey + u[2] * ez)
+    m.m[14] = f[0] * ex + f[1] * ey + f[2] * ez
+    return m
+
+// ---- meshes: interleaved position+normal, indexed ----
+
+struct Mesh:
+    verts: [Float]
+    indices: [Int]
+
+dfn mesh_new(verts: [Float], indices: [Int]) -> Mesh:
+    var mesh = Mesh(make_array(0, 0.0), make_array(0, 0))
+    mesh.verts = verts
+    mesh.indices = indices
+    return mesh
+
+dfn mesh_vertex_count(mesh: Mesh) -> Int:
+    return len(mesh.verts) / 6
+
+dfn _push_vert(verts: [Float], x: Float, y: Float, z: Float, nx: Float, ny: Float, nz: Float) -> Unit:
+    push(verts, x)
+    push(verts, y)
+    push(verts, z)
+    push(verts, nx)
+    push(verts, ny)
+    push(verts, nz)
+
+dfn _push_quad(indices: [Int], a: Int, b: Int, c: Int, d: Int) -> Unit:
+    push(indices, a)
+    push(indices, b)
+    push(indices, c)
+    push(indices, a)
+    push(indices, c)
+    push(indices, d)
+
+// Axis-aligned cube of the given edge length, flat normals.
+dfn mesh_cube(size: Float) -> Mesh:
+    var h = size / 2.0
+    var mesh = Mesh(make_array(0, 0.0), make_array(0, 0))
+    // Each face: normal, then four corners counter-clockwise
+    // seen from outside.
+    var faces = [
+        [0.0, 0.0, 1.0, 0.0 - h, 0.0 - h, h, h, 0.0 - h, h, h, h, h, 0.0 - h, h, h],
+        [0.0, 0.0, 0.0 - 1.0, h, 0.0 - h, 0.0 - h, 0.0 - h, 0.0 - h, 0.0 - h, 0.0 - h, h, 0.0 - h, h, h, 0.0 - h],
+        [1.0, 0.0, 0.0, h, 0.0 - h, h, h, 0.0 - h, 0.0 - h, h, h, 0.0 - h, h, h, h],
+        [0.0 - 1.0, 0.0, 0.0, 0.0 - h, 0.0 - h, 0.0 - h, 0.0 - h, 0.0 - h, h, 0.0 - h, h, h, 0.0 - h, h, 0.0 - h],
+        [0.0, 1.0, 0.0, 0.0 - h, h, h, h, h, h, h, h, 0.0 - h, 0.0 - h, h, 0.0 - h],
+        [0.0, 0.0 - 1.0, 0.0, 0.0 - h, 0.0 - h, 0.0 - h, h, 0.0 - h, 0.0 - h, h, 0.0 - h, h, 0.0 - h, 0.0 - h, h],
+        ]
+    var f = 0
+    while f < 6:
+        var face = faces[f]
+        var base = len(mesh.verts) / 6
+        var v = 0
+        while v < 4:
+            _push_vert(mesh.verts, face[3 + v * 3], face[4 + v * 3], face[5 + v * 3], face[0], face[1], face[2])
+            v = v + 1
+        _push_quad(mesh.indices, base, base + 1, base + 2, base + 3)
+        f = f + 1
+    return mesh
+
+// UV sphere, smooth normals. rings = latitude bands,
+// sectors = longitude slices.
+dfn mesh_sphere(radius: Float, rings: Int, sectors: Int) -> Mesh:
+    var mesh = Mesh(make_array(0, 0.0), make_array(0, 0))
+    var verts = mesh.verts
+    var indices = mesh.indices
+    var i = 0
+    while i <= rings:
+        var phi = 3.14159265358979 * float(i) / float(rings)
+        var j = 0
+        while j <= sectors:
+            var theta = 2.0 * 3.14159265358979 * float(j) / float(sectors)
+            var x = sin(phi) * cos(theta)
+            var y = cos(phi)
+            var z = sin(phi) * sin(theta)
+            _push_vert(verts, x * radius, y * radius, z * radius, x, y, z)
+            j = j + 1
+        i = i + 1
+    i = 0
+    while i < rings:
+        var j = 0
+        while j < sectors:
+            var a = i * (sectors + 1) + j
+            var b = a + sectors + 1
+            _push_quad(indices, a, a + 1, b + 1, b)
+            j = j + 1
+        i = i + 1
+    return mesh
+
+// Torus around the Y axis, smooth normals.
+dfn mesh_torus(radius: Float, tube: Float, rings: Int, sectors: Int) -> Mesh:
+    var mesh = Mesh(make_array(0, 0.0), make_array(0, 0))
+    var verts = mesh.verts
+    var indices = mesh.indices
+    var i = 0
+    while i <= rings:
+        var theta = 2.0 * 3.14159265358979 * float(i) / float(rings)
+        var j = 0
+        while j <= sectors:
+            var phi = 2.0 * 3.14159265358979 * float(j) / float(sectors)
+            var cx = cos(theta)
+            var sz = sin(theta)
+            var ring = radius + tube * cos(phi)
+            var nx = cos(phi) * cx
+            var ny = sin(phi)
+            var nz = cos(phi) * sz
+            _push_vert(verts, ring * cx, tube * sin(phi), ring * sz, nx, ny, nz)
+            j = j + 1
+        i = i + 1
+    i = 0
+    while i < rings:
+        var j = 0
+        while j < sectors:
+            var a = i * (sectors + 1) + j
+            var b = a + sectors + 1
+            _push_quad(indices, a, a + 1, b + 1, b)
+            j = j + 1
+        i = i + 1
+    return mesh
+
+// Cone with a capped base, apex up.
+dfn mesh_cone(radius: Float, height: Float, sectors: Int) -> Mesh:
+    var mesh = Mesh(make_array(0, 0.0), make_array(0, 0))
+    var verts = mesh.verts
+    var indices = mesh.indices
+    var slope = _norm3(height, radius, 0.0)
+    var j = 0
+    while j <= sectors:
+        var theta = 2.0 * 3.14159265358979 * float(j) / float(sectors)
+        var cx = cos(theta)
+        var sz = sin(theta)
+        _push_vert(verts, 0.0, height / 2.0, 0.0, slope[0] * cx, slope[1], slope[0] * sz)
+        _push_vert(verts, radius * cx, 0.0 - height / 2.0, radius * sz, slope[0] * cx, slope[1], slope[0] * sz)
+        j = j + 1
+    j = 0
+    while j < sectors:
+        var a = j * 2
+        push(indices, a)
+        push(indices, a + 3)
+        push(indices, a + 1)
+        push(indices, a)
+        push(indices, a + 2)
+        push(indices, a + 3)
+        j = j + 1
+    var center = len(verts) / 6
+    _push_vert(verts, 0.0, 0.0 - height / 2.0, 0.0, 0.0, 0.0 - 1.0, 0.0)
+    j = 0
+    while j <= sectors:
+        var theta = 2.0 * 3.14159265358979 * float(j) / float(sectors)
+        _push_vert(verts, radius * cos(theta), 0.0 - height / 2.0, radius * sin(theta), 0.0, 0.0 - 1.0, 0.0)
+        j = j + 1
+    j = 0
+    while j < sectors:
+        push(indices, center)
+        push(indices, center + 1 + j)
+        push(indices, center + 2 + j)
+        j = j + 1
+    return mesh
+
+// Ground plane in XZ, normal +Y.
+dfn mesh_plane(size: Float) -> Mesh:
+    var h = size / 2.0
+    var mesh = Mesh(make_array(0, 0.0), make_array(0, 0))
+    var verts = mesh.verts
+    var indices = mesh.indices
+    _push_vert(verts, 0.0 - h, 0.0, 0.0 - h, 0.0, 1.0, 0.0)
+    _push_vert(verts, 0.0 - h, 0.0, h, 0.0, 1.0, 0.0)
+    _push_vert(verts, h, 0.0, h, 0.0, 1.0, 0.0)
+    _push_vert(verts, h, 0.0, 0.0 - h, 0.0, 1.0, 0.0)
+    _push_quad(indices, 0, 1, 2, 3)
+    return mesh
+
+// ---- the backend handle ----
+
+struct WebGpu:
+    ok: Bool
+    width: Int
+    height: Int
+    presented: Int
+    closed: Bool
+    time_ms: Int
+    mouse_x: Int
+    mouse_y: Int
+    keys: Str
+    adapter: Str
+    error: Str
+    clear_r: Float
+    clear_g: Float
+    clear_b: Float
+    light_x: Float
+    light_y: Float
+    light_z: Float
+    cam_x: Float
+    cam_y: Float
+    cam_z: Float
+    view_proj: Mat4
+    mesh_count: Int
+    pending_ids: [Int]
+    pending_verts: [[Float]]
+    pending_indices: [[Int]]
+    draw_mesh: [Int]
+    draw_data: [Float]
+
+dfn _wgpu_blank(width: Int, height: Int) -> WebGpu:
+    return WebGpu(false, width, height, 0, false, 0, 0, 0, "", "", "", 0.05, 0.07, 0.12, 0.5, 0.8, 0.6, 0.0, 2.0, 6.0, mat_identity(), 0, make_array(0, 0), make_array(0, make_array(0, 0.0)), make_array(0, make_array(0, 0)), make_array(0, 0), make_array(0, 0.0))
+
+[wasm32]:
+    dfn _wgpu_open_impl(width: Int, height: Int, title: Str) -> WebGpu:
+        var gpu = _wgpu_blank(width, height)
+        gpu.adapter = "WebGPU (browser host)"
+        gpu.ok = true
+        return gpu
+
+[windows_x64]:
+    dfn _wgpu_open_impl(width: Int, height: Int, title: Str) -> WebGpu:
+        var gpu = _wgpu_blank(width, height)
+        gpu.error = "webgpu backend needs the wasm32 browser host; use pkg:velo-gpu/d3d12 on Windows"
+        return gpu
+
+[linux_x64]:
+    dfn _wgpu_open_impl(width: Int, height: Int, title: Str) -> WebGpu:
+        var gpu = _wgpu_blank(width, height)
+        gpu.error = "webgpu backend needs the wasm32 browser host; use pkg:velo-gpu/vulkan_swapchain on Linux"
+        return gpu
+
+[linux_arm64]:
+    dfn _wgpu_open_impl(width: Int, height: Int, title: Str) -> WebGpu:
+        var gpu = _wgpu_blank(width, height)
+        gpu.error = "webgpu backend needs the wasm32 browser host; use pkg:velo-gpu/vulkan_swapchain on Linux"
+        return gpu
+
+dfn webgpu_open(width: Int, height: Int, title: Str) -> WebGpu:
+    return _wgpu_open_impl(width, height, title)
+
+// Register a mesh for upload; returns its id for webgpu_draw.
+// The mesh travels with the next presented frame, so meshes can
+// be added before the loop or mid-animation.
+dfn webgpu_add_mesh(gpu: WebGpu, mesh: Mesh) -> Int:
+    var id = gpu.mesh_count
+    gpu.mesh_count = gpu.mesh_count + 1
+    push(gpu.pending_ids, id)
+    push(gpu.pending_verts, mesh.verts)
+    push(gpu.pending_indices, mesh.indices)
+    return id
+
+dfn webgpu_camera(gpu: WebGpu, ex: Float, ey: Float, ez: Float, tx: Float, ty: Float, tz: Float, fov_deg: Float) -> Unit:
+    gpu.cam_x = ex
+    gpu.cam_y = ey
+    gpu.cam_z = ez
+    var aspect = float(gpu.width) / float(gpu.height)
+    var proj = mat_perspective(fov_deg, aspect, 0.1, 100.0)
+    var view = mat_look_at(ex, ey, ez, tx, ty, tz, 0.0, 1.0, 0.0)
+    gpu.view_proj = mat_mul(proj, view)
+
+dfn webgpu_light(gpu: WebGpu, x: Float, y: Float, z: Float) -> Unit:
+    var n = _norm3(x, y, z)
+    gpu.light_x = n[0]
+    gpu.light_y = n[1]
+    gpu.light_z = n[2]
+
+dfn webgpu_clear(gpu: WebGpu, r: Float, g: Float, b: Float) -> Unit:
+    gpu.clear_r = r
+    gpu.clear_g = g
+    gpu.clear_b = b
+
+// Queue one draw of a registered mesh under a model matrix.
+dfn webgpu_draw(gpu: WebGpu, mesh_id: Int, model: Mat4, r: Float, g: Float, b: Float, a: Float) -> Unit:
+    var mvp = mat_mul(gpu.view_proj, model)
+    push(gpu.draw_mesh, mesh_id)
+    var i = 0
+    while i < 16:
+        push(gpu.draw_data, mvp.m[i])
+        i = i + 1
+    i = 0
+    while i < 16:
+        push(gpu.draw_data, model.m[i])
+        i = i + 1
+    push(gpu.draw_data, r)
+    push(gpu.draw_data, g)
+    push(gpu.draw_data, b)
+    push(gpu.draw_data, a)
+
+// Queue one draw by translation / rotation (radians) / scale.
+dfn webgpu_draw_trs(gpu: WebGpu, mesh_id: Int, x: Float, y: Float, z: Float, rx: Float, ry: Float, rz: Float, sx: Float, sy: Float, sz: Float, r: Float, g: Float, b: Float) -> Unit:
+    webgpu_draw(gpu, mesh_id, mat_trs(x, y, z, rx, ry, rz, sx, sy, sz), r, g, b, 1.0)
+
+// ---- frame input (wasm32: one line per frame on WASI stdin) ----
+
+[wasm32]:
+    dfn _wgpu_parse_int(s: Str, pos: [Int]) -> Int:
+        while pos[0] < len(s) and s[pos[0]] == 32:
+            pos[0] = pos[0] + 1
+        var neg = false
+        if pos[0] < len(s) and s[pos[0]] == 45:
+            neg = true
+            pos[0] = pos[0] + 1
+        var v = 0
+        while pos[0] < len(s) and s[pos[0]] >= 48 and s[pos[0]] <= 57:
+            v = v * 10 + (s[pos[0]] - 48)
+            pos[0] = pos[0] + 1
+        if neg:
+            return 0 - v
+        return v
+
+    dfn _wgpu_hex_val(c: Int) -> Int:
+        if c >= 48 and c <= 57:
+            return c - 48
+        if c >= 97 and c <= 102:
+            return c - 87
+        if c >= 65 and c <= 70:
+            return c - 55
+        return 0
+
+    // Input line: I <time_ms> <mouse_x> <mouse_y> <closed>
+    //             <keys as hex, or ->
+    // The host blocks in fd_read until the page sends the next
+    // frame tick, which is also the frame pacing.
+    dfn _wgpu_poll_impl(gpu: WebGpu) -> Unit:
+        var buf = @alloc(512)
+        var n = 0
+        [unlock-memory-partial]:
+            n = @read(0, buf, 512)
+        if n <= 0:
+            @free(buf)
+            gpu.closed = true
+            return
+        var bytes = make_array(0, 0)
+        [unlock-memory-partial]:
+            var i = 0
+            while i < n:
+                push(bytes, @load_u8(@pfrombits(@pbits(buf) + i)))
+                i = i + 1
+        @free(buf)
+        var line = str_from_bytes(bytes)
+        var pos = [1]
+        gpu.time_ms = _wgpu_parse_int(line, pos)
+        gpu.mouse_x = _wgpu_parse_int(line, pos)
+        gpu.mouse_y = _wgpu_parse_int(line, pos)
+        gpu.closed = _wgpu_parse_int(line, pos) != 0
+        while pos[0] < len(line) and line[pos[0]] == 32:
+            pos[0] = pos[0] + 1
+        var key_bytes = make_array(0, 0)
+        while pos[0] + 1 < len(line) and line[pos[0]] != 45 and line[pos[0]] != 10:
+            push(key_bytes, _wgpu_hex_val(line[pos[0]]) * 16 + _wgpu_hex_val(line[pos[0] + 1]))
+            pos[0] = pos[0] + 2
+        gpu.keys = str_from_bytes(key_bytes)
+
+[windows_x64]:
+    dfn _wgpu_poll_impl(gpu: WebGpu) -> Unit:
+        gpu.closed = true
+
+[linux_x64]:
+    dfn _wgpu_poll_impl(gpu: WebGpu) -> Unit:
+        gpu.closed = true
+
+[linux_arm64]:
+    dfn _wgpu_poll_impl(gpu: WebGpu) -> Unit:
+        gpu.closed = true
+
+// Begin a frame: wait for the host tick (time, mouse, keys),
+// clear the draw list. False when closed or never opened, so
+// `while webgpu_frame(gpu):` is the whole loop.
+dfn webgpu_frame(gpu: WebGpu) -> Bool:
+    if not gpu.ok or gpu.closed:
+        return false
+    gpu.keys = ""
+    _wgpu_poll_impl(gpu)
+    gpu.draw_mesh = make_array(0, 0)
+    gpu.draw_data = make_array(0, 0.0)
+    return not gpu.closed
+
+// ---- present (wasm32: one "VG3D" packet on WASI stdout) ----
+//
+// Header 80 B: magic "VG3D", total u32, width, height,
+//   new-mesh count, draw count, clear rgba f32, light dir xyz
+//   f32, time_ms u32, frame u32, reserved u32, camera xyz f32,
+//   reserved f32.
+// Meshes: id u32, vertex count u32, index count u32,
+//   verts f32 x6 per vertex (position, normal), indices u32.
+// Draws 148 B: mesh id u32, mvp 16 f32, model 16 f32,
+//   color rgba f32.
+[wasm32]:
+    dfn _wgpu_present_impl(gpu: WebGpu) -> Bool:
+        var total = 80 + len(gpu.draw_mesh) * 148
+        var mi = 0
+        while mi < len(gpu.pending_ids):
+            total = total + 12 + len(gpu.pending_verts[mi]) * 4 + len(gpu.pending_indices[mi]) * 4
+            mi = mi + 1
+        var buf = @alloc(total)
+        var off = 0
+        [unlock-memory-partial]:
+            @store_u8(buf, 86)
+            @store_u8(@pfrombits(@pbits(buf) + 1), 71)
+            @store_u8(@pfrombits(@pbits(buf) + 2), 51)
+            @store_u8(@pfrombits(@pbits(buf) + 3), 68)
+            @store_u32(@pfrombits(@pbits(buf) + 4), total)
+            @store_u32(@pfrombits(@pbits(buf) + 8), gpu.width)
+            @store_u32(@pfrombits(@pbits(buf) + 12), gpu.height)
+            @store_u32(@pfrombits(@pbits(buf) + 16), len(gpu.pending_ids))
+            @store_u32(@pfrombits(@pbits(buf) + 20), len(gpu.draw_mesh))
+            @store_f32(@pfrombits(@pbits(buf) + 24), gpu.clear_r)
+            @store_f32(@pfrombits(@pbits(buf) + 28), gpu.clear_g)
+            @store_f32(@pfrombits(@pbits(buf) + 32), gpu.clear_b)
+            @store_f32(@pfrombits(@pbits(buf) + 36), 1.0)
+            @store_f32(@pfrombits(@pbits(buf) + 40), gpu.light_x)
+            @store_f32(@pfrombits(@pbits(buf) + 44), gpu.light_y)
+            @store_f32(@pfrombits(@pbits(buf) + 48), gpu.light_z)
+            @store_u32(@pfrombits(@pbits(buf) + 52), gpu.time_ms)
+            @store_u32(@pfrombits(@pbits(buf) + 56), gpu.presented)
+            @store_u32(@pfrombits(@pbits(buf) + 60), 0)
+            @store_f32(@pfrombits(@pbits(buf) + 64), gpu.cam_x)
+            @store_f32(@pfrombits(@pbits(buf) + 68), gpu.cam_y)
+            @store_f32(@pfrombits(@pbits(buf) + 72), gpu.cam_z)
+            @store_f32(@pfrombits(@pbits(buf) + 76), 0.0)
+            off = 80
+            mi = 0
+            while mi < len(gpu.pending_ids):
+                var mb = @pbits(buf) + off
+                @store_u32(@pfrombits(mb), gpu.pending_ids[mi])
+                @store_u32(@pfrombits(mb + 4), len(gpu.pending_verts[mi]) / 6)
+                @store_u32(@pfrombits(mb + 8), len(gpu.pending_indices[mi]))
+                off = off + 12
+                var vi = 0
+                while vi < len(gpu.pending_verts[mi]):
+                    @store_f32(@pfrombits(@pbits(buf) + off), gpu.pending_verts[mi][vi])
+                    off = off + 4
+                    vi = vi + 1
+                var ii = 0
+                while ii < len(gpu.pending_indices[mi]):
+                    @store_u32(@pfrombits(@pbits(buf) + off), gpu.pending_indices[mi][ii])
+                    off = off + 4
+                    ii = ii + 1
+                mi = mi + 1
+            var d = 0
+            while d < len(gpu.draw_mesh):
+                var db = @pbits(buf) + off
+                @store_u32(@pfrombits(db), gpu.draw_mesh[d])
+                var k = 0
+                while k < 36:
+                    @store_f32(@pfrombits(db + 4 + k * 4), gpu.draw_data[d * 36 + k])
+                    k = k + 1
+                off = off + 148
+                d = d + 1
+            var written = 0
+            while written < total:
+                var w = @write(1, @pfrombits(@pbits(buf) + written), total - written)
+                if w <= 0:
+                    written = total
+                else:
+                    written = written + w
+        @free(buf)
+        gpu.pending_ids = make_array(0, 0)
+        gpu.pending_verts = make_array(0, make_array(0, 0.0))
+        gpu.pending_indices = make_array(0, make_array(0, 0))
+        gpu.presented = gpu.presented + 1
+        return true
+
+[windows_x64]:
+    dfn _wgpu_present_impl(gpu: WebGpu) -> Bool:
+        return false
+
+[linux_x64]:
+    dfn _wgpu_present_impl(gpu: WebGpu) -> Bool:
+        return false
+
+[linux_arm64]:
+    dfn _wgpu_present_impl(gpu: WebGpu) -> Bool:
+        return false
+
+// Present the declared frame. False (with gpu.error set) when
+// the backend is unavailable; gpu.presented counts frames.
+dfn webgpu_present(gpu: WebGpu) -> Bool:
+    if not gpu.ok:
+        return false
+    return _wgpu_present_impl(gpu)
+
+dfn webgpu_close(gpu: WebGpu) -> Unit:
+    gpu.ok = false
+    gpu.closed = true

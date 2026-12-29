@@ -20,6 +20,7 @@ import "vulkan.velo"
 import "vulkan_quad.velo"
 import "quad_spirv.velo"
 import "glyph_spirv.velo"
+import "image_spirv.velo"
 
 const SC_GLYPH_STRIDE_FLOATS = 12
 const VK_SUCCESS = 0
@@ -61,6 +62,18 @@ struct VkSwapchain:
     atlas_height: Int
     atlas_version: Int
     atlas_uploads: Int
+    image_pipeline: Int
+    image_vbuffer: Int
+    image_vb_mem: Int
+    image_vb_capacity: Int
+    image_tex: Int
+    image_mem: Int
+    image_view: Int
+    image_desc_set: Int
+    image_width: Int
+    image_height: Int
+    image_version: Int
+    image_uploads: Int
     acquire_sem: Int
     render_sem: Int
     fence: Int
@@ -83,9 +96,14 @@ struct VkSwapchain:
 dfn _sc_sym(sc: VkSwapchain, name: Str) -> Int:
     return vk_h_sym(sc.gpu.lib, name)
 
+// An empty (closed) swapchain handle: device == 0, present
+// fails closed. Hosts use it as the not-open value.
+dfn vk_swapchain_empty() -> VkSwapchain:
+    return _sc_empty()
+
 dfn _sc_empty() -> VkSwapchain:
     var g = vk_empty()
-    return VkSwapchain(g, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    return VkSwapchain(g, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 
 // Query caps/formats/modes and (re)create swapchain + views +
 // framebuffers at the clamped extent. Render pass and pipeline are
@@ -356,10 +374,10 @@ dfn _sc_glyph_pipeline(sc: VkSwapchain) -> Bool:
     sc.atlas_dsl = vk_h_r64(out, 0)
     var pool_size = vk_h_zero(8)
     vk_h_w32(pool_size, 0, 1)
-    vk_h_w32(pool_size, 4, 1)
+    vk_h_w32(pool_size, 4, 2)
     var pool_ci = vk_h_zero(40)
     vk_h_w32(pool_ci, 0, 33)
-    vk_h_w32(pool_ci, 20, 1)
+    vk_h_w32(pool_ci, 20, 2)
     vk_h_w32(pool_ci, 24, 1)
     [unlock-memory-partial]:
         vk_h_w64(pool_ci, 32, @pbits(pool_size))
@@ -383,6 +401,12 @@ dfn _sc_glyph_pipeline(sc: VkSwapchain) -> Bool:
         d.last_error = ERR_SUBMIT_FAILED
         return false
     sc.atlas_desc_set = vk_h_r64(set_arr, 0)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(s_alloc_sets), d.device, set_ai, set_arr)
+    if rc != 0:
+        d.last_error = ERR_SUBMIT_FAILED
+        return false
+    sc.image_desc_set = vk_h_r64(set_arr, 0)
     var push_range = vk_h_zero(12)
     vk_h_w32(push_range, 0, 1)
     vk_h_w32(push_range, 8, 8)
@@ -492,9 +516,24 @@ dfn _sc_glyph_pipeline(sc: VkSwapchain) -> Bool:
         d.last_error = ERR_SUBMIT_FAILED
         return false
     sc.glyph_pipeline = vk_h_r64(out, 0)
+    // Image pipeline: same vertex stage, layout and lane shape as
+    // the glyph pipeline; only the fragment stage differs (RGBA
+    // image instead of R8 atlas coverage).
+    var image_frag_mod = vk_shader_module(d, s_shader, image_frag_spirv())
+    if image_frag_mod == 0:
+        d.last_error = ERR_SUBMIT_FAILED
+        return false
+    vk_h_w64(stages, 72, image_frag_mod)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(s_pipelines), d.device, 0, 1, gpci, 0, out)
+    if rc != 0:
+        d.last_error = ERR_SUBMIT_FAILED
+        return false
+    sc.image_pipeline = vk_h_r64(out, 0)
     [unlock-memory-partial]:
         @call_ptr(@pfrombits(s_destroy_shader), d.device, vert_mod, 0)
         @call_ptr(@pfrombits(s_destroy_shader), d.device, frag_mod, 0)
+        @call_ptr(@pfrombits(s_destroy_shader), d.device, image_frag_mod, 0)
     return true
 
 // Render pass (final layout PRESENT_SRC) + quad pipeline, created
@@ -763,28 +802,36 @@ dfn vk_swapchain_resize(sc: VkSwapchain, width: Int, height: Int) -> Bool:
     return _sc_recreate(sc, width, height)
 
 // Grow/write one host-visible instance lane buffer for this frame.
-// glyph selects the glyph lane buffer (12-float stride); otherwise
-// the quad lane buffer (10-float stride) is written.
-dfn _sc_write_instances(sc: VkSwapchain, instances: [Float], count: Int, stride_floats: Int, glyph: Bool) -> Bool:
+// lane selects the buffer: 0 quad (10-float stride), 1 glyph and
+// 2 image (both 12-float stride).
+dfn _sc_write_instances(sc: VkSwapchain, instances: [Float], count: Int, stride_floats: Int, lane: Int) -> Bool:
     var d = sc.gpu
     var capacity = sc.vb_capacity
-    if glyph:
+    if lane == 1:
         capacity = sc.glyph_vb_capacity
+    if lane == 2:
+        capacity = sc.image_vb_capacity
     if count > capacity:
         [unlock-memory-partial]:
             @call_ptr(@pfrombits(d.s_device_wait_idle), d.device)
-        if glyph and sc.glyph_vbuffer != 0:
+        if lane == 1 and sc.glyph_vbuffer != 0:
             [unlock-memory-partial]:
                 @call_ptr(@pfrombits(d.s_destroy_buffer), d.device, sc.glyph_vbuffer, 0)
                 @call_ptr(@pfrombits(d.s_free_mem), d.device, sc.glyph_vb_mem, 0)
             sc.glyph_vbuffer = 0
             sc.glyph_vb_mem = 0
-        if not glyph and sc.vbuffer != 0:
+        if lane == 0 and sc.vbuffer != 0:
             [unlock-memory-partial]:
                 @call_ptr(@pfrombits(d.s_destroy_buffer), d.device, sc.vbuffer, 0)
                 @call_ptr(@pfrombits(d.s_free_mem), d.device, sc.vb_mem, 0)
             sc.vbuffer = 0
             sc.vb_mem = 0
+        if lane == 2 and sc.image_vbuffer != 0:
+            [unlock-memory-partial]:
+                @call_ptr(@pfrombits(d.s_destroy_buffer), d.device, sc.image_vbuffer, 0)
+                @call_ptr(@pfrombits(d.s_free_mem), d.device, sc.image_vb_mem, 0)
+            sc.image_vbuffer = 0
+            sc.image_vb_mem = 0
         var cap = count
         if cap < 256:
             cap = 256
@@ -813,19 +860,25 @@ dfn _sc_write_instances(sc: VkSwapchain, instances: [Float], count: Int, stride_
             return false
         [unlock-memory-partial]:
             rc = @call_ptr(@pfrombits(d.s_bind_buffer_mem), d.device, buffer, mem, 0)
-        if glyph:
+        if lane == 1:
             sc.glyph_vbuffer = buffer
             sc.glyph_vb_mem = mem
             sc.glyph_vb_capacity = cap
-        else:
+        if lane == 2:
+            sc.image_vbuffer = buffer
+            sc.image_vb_mem = mem
+            sc.image_vb_capacity = cap
+        if lane == 0:
             sc.vbuffer = buffer
             sc.vb_mem = mem
             sc.vb_capacity = cap
     if count == 0:
         return true
     var mem2 = sc.vb_mem
-    if glyph:
+    if lane == 1:
         mem2 = sc.glyph_vb_mem
+    if lane == 2:
+        mem2 = sc.image_vb_mem
     var mapped = vk_h_zero(8)
     var rc2 = 0
     [unlock-memory-partial]:
@@ -1033,10 +1086,197 @@ dfn _sc_upload_atlas(sc: VkSwapchain, atlas_alpha: [Int], atlas_w: Int, atlas_h:
     d.last_error = ERR_NONE
     return true
 
+// Upload the RGBA8 sRGB image when (width, height, version)
+// differs from the cached texture. Same staging/barrier/fence
+// path as the atlas upload; pixels are row-major RGBA bytes.
+dfn _sc_upload_image(sc: VkSwapchain, image_pixels: [Int], image_w: Int, image_h: Int, image_version: Int) -> Bool:
+    var d = sc.gpu
+    if image_w <= 0 or image_h <= 0 or len(image_pixels) < image_w * image_h * 4:
+        d.last_error = ERR_INVALID_DESC
+        return false
+    if sc.image_tex != 0 and sc.image_width == image_w and sc.image_height == image_h and sc.image_version == image_version:
+        return true
+    var s_update_sets = _sc_sym(sc, "vkUpdateDescriptorSets")
+    var s_barrier = _sc_sym(sc, "vkCmdPipelineBarrier")
+    var s_copy_buf_image = _sc_sym(sc, "vkCmdCopyBufferToImage")
+    if s_update_sets == 0 or s_barrier == 0 or s_copy_buf_image == 0 or sc.image_desc_set == 0:
+        d.last_error = ERR_NO_DEVICE
+        return false
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_device_wait_idle), d.device)
+    if sc.image_view != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(d.s_destroy_image_view), d.device, sc.image_view, 0)
+        sc.image_view = 0
+    if sc.image_tex != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(d.s_destroy_image), d.device, sc.image_tex, 0)
+            @call_ptr(@pfrombits(d.s_free_mem), d.device, sc.image_mem, 0)
+        sc.image_tex = 0
+        sc.image_mem = 0
+    sc.image_width = 0
+    sc.image_height = 0
+    var out = vk_h_zero(8)
+    var rc = 0
+    // staging buffer with the alpha bytes
+    var staging_size = image_w * image_h * 4
+    var bci = vk_h_zero(56)
+    vk_h_w32(bci, 0, 12)
+    vk_h_w64(bci, 24, staging_size)
+    vk_h_w32(bci, 32, 1)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_buffer), d.device, bci, 0, out)
+    if rc != 0:
+        d.last_error = ERR_OUT_OF_MEMORY
+        return false
+    var staging = vk_h_r64(out, 0)
+    var req = vk_h_zero(24)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_buffer_mem_req), d.device, staging, req)
+    var staging_type = vk_h_mem_type(d, vk_h_r32(req, 16), 6)
+    if staging_type < 0:
+        d.last_error = ERR_OUT_OF_MEMORY
+        return false
+    var staging_mem = vk_h_alloc(d, vk_h_r64(req, 0), staging_type)
+    if staging_mem == 0:
+        return false
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_bind_buffer_mem), d.device, staging, staging_mem, 0)
+    var mapped = vk_h_zero(8)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_map_mem), d.device, staging_mem, 0, staging_size, 0, mapped)
+    if rc != 0:
+        d.last_error = ERR_OUT_OF_MEMORY
+        return false
+    var base = vk_h_r64(mapped, 0)
+    var bi = 0
+    while bi < staging_size:
+        [unlock-memory-partial]:
+            @store_u8(@pfrombits(base + bi), image_pixels[bi] & 255)
+        bi = bi + 1
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_unmap_mem), d.device, staging_mem)
+    // image texture R8G8B8A8_SRGB (43), sampled + transfer dst
+    var ici = vk_h_zero(88)
+    vk_h_w32(ici, 0, 14)
+    vk_h_w32(ici, 20, 1)
+    vk_h_w32(ici, 24, 43)
+    vk_h_w32(ici, 28, image_w)
+    vk_h_w32(ici, 32, image_h)
+    vk_h_w32(ici, 36, 1)
+    vk_h_w32(ici, 40, 1)
+    vk_h_w32(ici, 44, 1)
+    vk_h_w32(ici, 48, 1)
+    vk_h_w32(ici, 56, 6)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_image), d.device, ici, 0, out)
+    if rc != 0:
+        d.last_error = ERR_OUT_OF_MEMORY
+        return false
+    sc.image_tex = vk_h_r64(out, 0)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_image_mem_req), d.device, sc.image_tex, req)
+    var image_type = vk_h_mem_type(d, vk_h_r32(req, 16), 1)
+    if image_type < 0:
+        image_type = vk_h_mem_type(d, vk_h_r32(req, 16), 0)
+    sc.image_mem = vk_h_alloc(d, vk_h_r64(req, 0), image_type)
+    if sc.image_mem == 0:
+        return false
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_bind_image_mem), d.device, sc.image_tex, sc.image_mem, 0)
+    var ivci = vk_h_zero(80)
+    vk_h_w32(ivci, 0, 15)
+    vk_h_w64(ivci, 24, sc.image_tex)
+    vk_h_w32(ivci, 32, 1)
+    vk_h_w32(ivci, 36, 43)
+    vk_h_w32(ivci, 56, 1)
+    vk_h_w32(ivci, 64, 1)
+    vk_h_w32(ivci, 72, 1)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_image_view), d.device, ivci, 0, out)
+    if rc != 0:
+        d.last_error = ERR_SUBMIT_FAILED
+        return false
+    sc.image_view = vk_h_r64(out, 0)
+    var image_info = vk_h_zero(24)
+    vk_h_w64(image_info, 0, sc.atlas_sampler)
+    vk_h_w64(image_info, 8, sc.image_view)
+    vk_h_w32(image_info, 16, 5)
+    var write_set = vk_h_zero(64)
+    vk_h_w32(write_set, 0, 35)
+    vk_h_w64(write_set, 16, sc.image_desc_set)
+    vk_h_w32(write_set, 32, 1)
+    vk_h_w32(write_set, 36, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(write_set, 40, @pbits(image_info))
+        @call_ptr(@pfrombits(s_update_sets), d.device, 1, write_set, 0, 0)
+    // one-time upload on the present command buffer + exact fence
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(sc.s_reset_cmd), sc.cmd, 0)
+    var cbbi = vk_h_zero(32)
+    vk_h_w32(cbbi, 0, 42)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_begin_cmd), sc.cmd, cbbi)
+    var barrier = vk_h_zero(72)
+    vk_h_w32(barrier, 0, 45)
+    vk_h_w32(barrier, 24, 0)
+    vk_h_w32(barrier, 28, 7)
+    vk_h_w32(barrier, 32, 0 - 1)
+    vk_h_w32(barrier, 36, 0 - 1)
+    vk_h_w64(barrier, 40, sc.image_tex)
+    vk_h_w32(barrier, 48, 1)
+    vk_h_w32(barrier, 56, 1)
+    vk_h_w32(barrier, 64, 1)
+    var upload_region = vk_h_zero(56)
+    vk_h_w32(upload_region, 16, 1)
+    vk_h_w32(upload_region, 28, 1)
+    vk_h_w32(upload_region, 44, image_w)
+    vk_h_w32(upload_region, 48, image_h)
+    vk_h_w32(upload_region, 52, 1)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(s_barrier), sc.cmd, 1, 4096, 0, 0, 0, 0, 0, 1, barrier)
+        @call_ptr(@pfrombits(s_copy_buf_image), sc.cmd, staging, sc.image_tex, 7, 1, upload_region)
+    vk_h_w32(barrier, 16, 4096)
+    vk_h_w32(barrier, 20, 32)
+    vk_h_w32(barrier, 24, 7)
+    vk_h_w32(barrier, 28, 5)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(s_barrier), sc.cmd, 4096, 128, 0, 0, 0, 0, 0, 1, barrier)
+        rc = @call_ptr(@pfrombits(d.s_end_cmd), sc.cmd)
+    var cmd_arr = vk_h_zero(8)
+    vk_h_w64(cmd_arr, 0, sc.cmd)
+    var si = vk_h_zero(72)
+    vk_h_w32(si, 0, 4)
+    vk_h_w32(si, 40, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(si, 48, @pbits(cmd_arr))
+        rc = @call_ptr(@pfrombits(d.s_queue_submit), d.queue, 1, si, sc.fence)
+    if rc != 0:
+        d.last_error = ERR_SUBMIT_FAILED
+        sc.last_result = rc
+        return false
+    d.fence_serial = d.fence_serial + 1
+    var fence_arr = vk_h_zero(8)
+    vk_h_w64(fence_arr, 0, sc.fence)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_wait_fences), d.device, 1, fence_arr, 1, 0 - 1)
+        @call_ptr(@pfrombits(sc.s_reset_fences), d.device, 1, fence_arr)
+        @call_ptr(@pfrombits(d.s_destroy_buffer), d.device, staging, 0)
+        @call_ptr(@pfrombits(d.s_free_mem), d.device, staging_mem, 0)
+    if rc != 0:
+        d.last_error = ERR_DEVICE_LOST
+        return false
+    sc.image_width = image_w
+    sc.image_height = image_h
+    sc.image_version = image_version
+    sc.image_uploads = sc.image_uploads + 1
+    d.last_error = ERR_NONE
+    return true
+
 // Present one quad-only frame. See vk_swapchain_present_glyphs for
 // the same present with a glyph lane sampling an R8 atlas.
 dfn vk_swapchain_present(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, instances: [Float], count: Int) -> Bool:
-    return _sc_present_impl(sc, bg_r, bg_g, bg_b, instances, count, make_array(0, 0.0), 0, make_array(0, 0), 0, 0, 0)
+    return _sc_present_impl(sc, bg_r, bg_g, bg_b, instances, count, make_array(0, 0.0), 0, make_array(0, 0), 0, 0, 0, make_array(0, 0.0), 0, make_array(0, 0), 0, 0, 0)
 
 // Present one frame with text: acquire, one instanced quad draw
 // then one instanced glyph draw sampling the atlas (uploaded only
@@ -1044,9 +1284,16 @@ dfn vk_swapchain_present(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float,
 // Recreates once on out-of-date. Either lane may be empty; a glyph
 // lane without a valid atlas fails closed.
 dfn vk_swapchain_present_glyphs(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, instances: [Float], count: Int, glyph_instances: [Float], glyph_count: Int, atlas_alpha: [Int], atlas_w: Int, atlas_h: Int, atlas_version: Int) -> Bool:
-    return _sc_present_impl(sc, bg_r, bg_g, bg_b, instances, count, glyph_instances, glyph_count, atlas_alpha, atlas_w, atlas_h, atlas_version)
+    return _sc_present_impl(sc, bg_r, bg_g, bg_b, instances, count, glyph_instances, glyph_count, atlas_alpha, atlas_w, atlas_h, atlas_version, make_array(0, 0.0), 0, make_array(0, 0), 0, 0, 0)
 
-dfn _sc_present_impl(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, instances: [Float], count: Int, glyph_instances: [Float], glyph_count: Int, atlas_alpha: [Int], atlas_w: Int, atlas_h: Int, atlas_version: Int) -> Bool:
+// Same present plus an RGBA image lane (12-float instances like
+// the glyph lane, drawn last, sampling one RGBA8 sRGB texture
+// uploaded only when image_version or the size changes). This is
+// the Vulkan counterpart of d3d12_present_quads_glyphs_image.
+dfn vk_swapchain_present_glyphs_image(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, instances: [Float], count: Int, glyph_instances: [Float], glyph_count: Int, atlas_alpha: [Int], atlas_w: Int, atlas_h: Int, atlas_version: Int, image_instances: [Float], image_count: Int, image_pixels: [Int], image_w: Int, image_h: Int, image_version: Int) -> Bool:
+    return _sc_present_impl(sc, bg_r, bg_g, bg_b, instances, count, glyph_instances, glyph_count, atlas_alpha, atlas_w, atlas_h, atlas_version, image_instances, image_count, image_pixels, image_w, image_h, image_version)
+
+dfn _sc_present_impl(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, instances: [Float], count: Int, glyph_instances: [Float], glyph_count: Int, atlas_alpha: [Int], atlas_w: Int, atlas_h: Int, atlas_version: Int, image_instances: [Float], image_count: Int, image_pixels: [Int], image_w: Int, image_h: Int, image_version: Int) -> Bool:
     var clear_stash = vk_h_zero(16)
     [unlock-memory-partial]:
         @store_f32(clear_stash, vk_srgb_lin(bg_r))
@@ -1066,11 +1313,21 @@ dfn _sc_present_impl(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, ins
     if glyph_count > 0 and (atlas_w <= 0 or atlas_h <= 0 or len(atlas_alpha) < atlas_w * atlas_h):
         d.last_error = ERR_INVALID_DESC
         return false
-    if not _sc_write_instances(sc, instances, count, QUAD_STRIDE_FLOATS, false):
+    if image_count < 0 or len(image_instances) < image_count * SC_GLYPH_STRIDE_FLOATS:
+        d.last_error = ERR_INVALID_DESC
         return false
-    if not _sc_write_instances(sc, glyph_instances, glyph_count, SC_GLYPH_STRIDE_FLOATS, true):
+    if image_count > 0 and (image_w <= 0 or image_h <= 0 or len(image_pixels) < image_w * image_h * 4):
+        d.last_error = ERR_INVALID_DESC
+        return false
+    if not _sc_write_instances(sc, instances, count, QUAD_STRIDE_FLOATS, 0):
+        return false
+    if not _sc_write_instances(sc, glyph_instances, glyph_count, SC_GLYPH_STRIDE_FLOATS, 1):
+        return false
+    if not _sc_write_instances(sc, image_instances, image_count, SC_GLYPH_STRIDE_FLOATS, 2):
         return false
     if glyph_count > 0 and not _sc_upload_atlas(sc, atlas_alpha, atlas_w, atlas_h, atlas_version):
+        return false
+    if image_count > 0 and not _sc_upload_image(sc, image_pixels, image_w, image_h, image_version):
         return false
     var s_bind_pipeline = _sc_sym(sc, "vkCmdBindPipeline")
     var s_bind_vb = _sc_sym(sc, "vkCmdBindVertexBuffers")
@@ -1147,6 +1404,16 @@ dfn _sc_present_impl(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, ins
                     @call_ptr(@pfrombits(s_bind_vb), sc.cmd, 0, 1, vb_arr, vb_off)
                     @call_ptr(@pfrombits(s_push), sc.cmd, sc.glyph_layout, 1, 0, 8, push_data)
                     @call_ptr(@pfrombits(s_draw), sc.cmd, 6, glyph_count, 0, 0)
+            if image_count > 0:
+                vk_h_w64(vb_arr, 0, sc.image_vbuffer)
+                var iset_arr = vk_h_zero(8)
+                vk_h_w64(iset_arr, 0, sc.image_desc_set)
+                [unlock-memory-partial]:
+                    @call_ptr(@pfrombits(s_bind_pipeline), sc.cmd, 0, sc.image_pipeline)
+                    @call_ptr(@pfrombits(s_bind_sets), sc.cmd, 0, sc.glyph_layout, 0, 1, iset_arr, 0, 0)
+                    @call_ptr(@pfrombits(s_bind_vb), sc.cmd, 0, 1, vb_arr, vb_off)
+                    @call_ptr(@pfrombits(s_push), sc.cmd, sc.glyph_layout, 1, 0, 8, push_data)
+                    @call_ptr(@pfrombits(s_draw), sc.cmd, 6, image_count, 0, 0)
             [unlock-memory-partial]:
                 @call_ptr(@pfrombits(d.s_cmd_end_rp), sc.cmd)
                 rc = @call_ptr(@pfrombits(d.s_end_cmd), sc.cmd)
@@ -1230,6 +1497,7 @@ dfn vk_swapchain_close(sc: VkSwapchain) -> Unit:
         @call_ptr(@pfrombits(s_destroy_pipeline), d.device, sc.pipeline, 0)
         @call_ptr(@pfrombits(s_destroy_layout), d.device, sc.layout, 0)
         @call_ptr(@pfrombits(s_destroy_pipeline), d.device, sc.glyph_pipeline, 0)
+        @call_ptr(@pfrombits(s_destroy_pipeline), d.device, sc.image_pipeline, 0)
         @call_ptr(@pfrombits(s_destroy_layout), d.device, sc.glyph_layout, 0)
         @call_ptr(@pfrombits(s_destroy_desc_pool), d.device, sc.atlas_desc_pool, 0)
         @call_ptr(@pfrombits(s_destroy_dsl), d.device, sc.atlas_dsl, 0)
@@ -1242,6 +1510,13 @@ dfn vk_swapchain_close(sc: VkSwapchain) -> Unit:
         [unlock-memory-partial]:
             @call_ptr(@pfrombits(d.s_destroy_image), d.device, sc.atlas_image, 0)
             @call_ptr(@pfrombits(d.s_free_mem), d.device, sc.atlas_mem, 0)
+    if sc.image_view != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(d.s_destroy_image_view), d.device, sc.image_view, 0)
+    if sc.image_tex != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(d.s_destroy_image), d.device, sc.image_tex, 0)
+            @call_ptr(@pfrombits(d.s_free_mem), d.device, sc.image_mem, 0)
     if sc.vbuffer != 0:
         [unlock-memory-partial]:
             @call_ptr(@pfrombits(d.s_destroy_buffer), d.device, sc.vbuffer, 0)
@@ -1250,5 +1525,9 @@ dfn vk_swapchain_close(sc: VkSwapchain) -> Unit:
         [unlock-memory-partial]:
             @call_ptr(@pfrombits(d.s_destroy_buffer), d.device, sc.glyph_vbuffer, 0)
             @call_ptr(@pfrombits(d.s_free_mem), d.device, sc.glyph_vb_mem, 0)
+    if sc.image_vbuffer != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(d.s_destroy_buffer), d.device, sc.image_vbuffer, 0)
+            @call_ptr(@pfrombits(d.s_free_mem), d.device, sc.image_vb_mem, 0)
     sc.swapchain = 0
     vk_close(d)

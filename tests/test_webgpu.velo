@@ -1,0 +1,124 @@
+import "../src/webgpu"
+import "std:math"
+
+var passed = 0
+
+dfn check(cond: Bool, msg: Str) -> Unit:
+    if not cond:
+        panic("FAIL: " + msg)
+    passed = passed + 1
+
+dfn near(a: Float, b: Float) -> Bool:
+    return fabs(a - b) < 0.0001
+
+// Signed volume of a closed mesh: positive only when every
+// triangle winds counter-clockwise seen from outside, which is
+// what the WebGPU presenter's back-face culling expects.
+dfn signed_volume(mesh: Mesh) -> Float:
+    var v = 0.0
+    var i = 0
+    while i < len(mesh.indices):
+        var a = mesh.indices[i] * 6
+        var b = mesh.indices[i + 1] * 6
+        var c = mesh.indices[i + 2] * 6
+        var ax = mesh.verts[a]
+        var ay = mesh.verts[a + 1]
+        var az = mesh.verts[a + 2]
+        var bx = mesh.verts[b]
+        var by = mesh.verts[b + 1]
+        var bz = mesh.verts[b + 2]
+        var cx = mesh.verts[c]
+        var cy = mesh.verts[c + 1]
+        var cz = mesh.verts[c + 2]
+        v = v + ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)
+        i = i + 3
+    return v / 6.0
+
+dfn indices_in_range(mesh: Mesh) -> Bool:
+    var i = 0
+    while i < len(mesh.indices):
+        if mesh.indices[i] < 0 or mesh.indices[i] >= mesh_vertex_count(mesh):
+            return false
+        i = i + 1
+    return true
+
+dfn normals_unit(mesh: Mesh) -> Bool:
+    var i = 0
+    while i < mesh_vertex_count(mesh):
+        var nx = mesh.verts[i * 6 + 3]
+        var ny = mesh.verts[i * 6 + 4]
+        var nz = mesh.verts[i * 6 + 5]
+        if fabs(sqrt(nx * nx + ny * ny + nz * nz) - 1.0) > 0.001:
+            return false
+        i = i + 1
+    return true
+
+// matrices
+var id = mat_identity()
+var tr = mat_translate(1.0, 2.0, 3.0)
+var m = mat_mul(id, tr)
+check(near(m.m[12], 1.0) and near(m.m[13], 2.0) and near(m.m[14], 3.0), "identity * translate")
+var sc = mat_mul(tr, mat_scale(2.0, 2.0, 2.0))
+check(near(sc.m[0], 2.0) and near(sc.m[12], 1.0), "translate * scale keeps offset")
+var rot = mat_rotate_y(3.14159265358979 / 2.0)
+check(near(rot.m[0], 0.0) and near(rot.m[2], 0.0 - 1.0) and near(rot.m[8], 1.0), "rotate y 90deg")
+var proj = mat_perspective(55.0, 1.6, 0.1, 100.0)
+check(proj.m[5] > 1.9 and proj.m[5] < 1.93, "perspective focal")
+check(near(proj.m[11], 0.0 - 1.0), "perspective w row")
+check(proj.m[10] < 0.0 and proj.m[14] < 0.0, "perspective depth webgpu z 0..1")
+var view = mat_look_at(0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+check(near(view.m[0], 1.0) and near(view.m[5], 1.0) and near(view.m[10], 1.0), "look_at down -z basis")
+check(near(view.m[14], 0.0 - 5.0), "look_at eye offset")
+var trs = mat_trs(1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 2.0, 2.0)
+check(near(trs.m[0], 2.0) and near(trs.m[12], 1.0), "trs compose")
+
+// meshes: counts, index range, unit normals, outward winding
+var cube = mesh_cube(2.0)
+check(mesh_vertex_count(cube) == 24 and len(cube.indices) == 36, "cube counts")
+check(indices_in_range(cube) and normals_unit(cube), "cube indices/normals")
+check(near(signed_volume(cube), 8.0), "cube volume outward")
+
+var sphere = mesh_sphere(1.0, 16, 24)
+check(mesh_vertex_count(sphere) == 17 * 25, "sphere vertex count")
+check(len(sphere.indices) == 16 * 24 * 6, "sphere index count")
+check(indices_in_range(sphere) and normals_unit(sphere), "sphere indices/normals")
+var sv = signed_volume(sphere)
+check(sv > 3.9 and sv < 4.19, "sphere volume outward near 4.19")
+
+var torus = mesh_torus(1.0, 0.35, 32, 16)
+check(indices_in_range(torus) and normals_unit(torus), "torus indices/normals")
+var tv = signed_volume(torus)
+check(tv > 2.0 and tv < 2.5, "torus volume outward near 2.42")
+
+var cone = mesh_cone(1.0, 2.0, 24)
+check(indices_in_range(cone) and normals_unit(cone), "cone indices/normals")
+var cv = signed_volume(cone)
+check(cv > 1.9 and cv < 2.1, "cone volume outward near 2.09")
+
+var plane = mesh_plane(10.0)
+check(mesh_vertex_count(plane) == 4 and len(plane.indices) == 6, "plane counts")
+check(near(plane.verts[4], 1.0), "plane normal up")
+
+// backend handle: off wasm32 open fails cleanly, never panics;
+// on wasm32 the browser host answers. Either way the draw-list
+// bookkeeping is exercised.
+var gpu = webgpu_open(960, 600, "test")
+var cube_id = webgpu_add_mesh(gpu, cube)
+var sphere_id = webgpu_add_mesh(gpu, sphere)
+check(cube_id == 0 and sphere_id == 1, "mesh ids sequential")
+check(len(gpu.pending_ids) == 2, "meshes pending upload")
+webgpu_camera(gpu, 0.0, 2.0, 6.0, 0.0, 0.0, 0.0, 55.0)
+webgpu_clear(gpu, 0.1, 0.2, 0.3)
+webgpu_draw_trs(gpu, cube_id, 0.0, 0.0, 0.0, 0.3, 0.5, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0)
+webgpu_draw(gpu, sphere_id, mat_translate(2.0, 0.0, 0.0), 0.0, 1.0, 0.0, 1.0)
+check(len(gpu.draw_mesh) == 2 and len(gpu.draw_data) == 72, "draw list packed 36 floats each")
+if gpu.ok:
+    check(gpu.adapter != "", "wasm adapter named")
+else:
+    check(gpu.error != "", "native open fails with reason")
+    check(not webgpu_frame(gpu), "native frame loop ends")
+    check(not webgpu_present(gpu), "native present refused")
+webgpu_close(gpu)
+check(gpu.closed, "close marks closed")
+
+println("velo-gpu webgpu PASS " + str(passed) + " checks")

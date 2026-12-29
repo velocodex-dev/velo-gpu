@@ -1,5 +1,5 @@
-// Regenerate src/quad_spirv.velo and src/glyph_spirv.velo from the
-// quad/glyph shader pairs. Pure Velocodex tool; the only external
+// Regenerate src/quad_spirv.velo, src/glyph_spirv.velo and
+// src/image_spirv.velo from the quad/glyph/image shader pairs. Pure Velocodex tool; the only external
 // program is glslangValidator, which compiles GLSL to SPIR-V.
 //
 // Run from the package root or this shaders/ directory:
@@ -38,6 +38,12 @@ dfn pipeline_note(pipe: Str) -> Str:
         sb_append(out, "// SPIR-V words for the instanced rounded-quad pipeline: one\n")
         sb_append(out, "// instance = rect(x,y,w,h) + color(r,g,b,a) + misc(radius,0),\n")
         sb_append(out, "// 10 floats, viewport size as push constants.\n")
+        return sb_str(out)
+    if pipe == "image":
+        sb_append(out, "// SPIR-V words for the instanced image pipeline: one\n")
+        sb_append(out, "// instance = rect(x,y,w,h) + uv(u0,v0,u1,v1) + color(r,g,b,a),\n")
+        sb_append(out, "// 12 floats, viewport size as push constants, the RGBA8 sRGB\n")
+        sb_append(out, "// image bound as a combined image sampler at set 0 binding 0.\n")
         return sb_str(out)
     sb_append(out, "// SPIR-V words for the instanced glyph pipeline: one\n")
     sb_append(out, "// instance = rect(x,y,w,h) + uv(u0,v0,u1,v1) + color(r,g,b,a),\n")
@@ -129,17 +135,23 @@ if root == "":
 var glslang = find_glslang()
 var quad = generate_pipeline(glslang, root, "quad")
 var glyph = generate_pipeline(glslang, root, "glyph")
+var image = generate_pipeline(glslang, root, "image")
 var quad_path = join_path(root, "src/quad_spirv.velo")
 var glyph_path = join_path(root, "src/glyph_spirv.velo")
+var image_path = join_path(root, "src/image_spirv.velo")
 
 if check_only:
     if not file_exists(quad_path) or read_file(quad_path) != quad:
         panic("gen_spirv: " + quad_path + " is stale; run shaders/gen_spirv.velo")
     if not file_exists(glyph_path) or read_file(glyph_path) != glyph:
         panic("gen_spirv: " + glyph_path + " is stale; run shaders/gen_spirv.velo")
+    if not file_exists(image_path) or read_file(image_path) != image:
+        panic("gen_spirv: " + image_path + " is stale; run shaders/gen_spirv.velo")
     println("gen_spirv: SPIR-V modules up to date")
 else:
     write_file(quad_path, quad)
     println("wrote " + quad_path)
     write_file(glyph_path, glyph)
     println("wrote " + glyph_path)
+    write_file(image_path, image)
+    println("wrote " + image_path)

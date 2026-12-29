@@ -1,8 +1,8 @@
 # gpu
 
 GPU programming for Velocodex, in pure Velo. Build and test against
-an in-memory device anywhere, then present with Vulkan on Linux or
-D3D12 on Windows.
+an in-memory device anywhere, then present with Vulkan on Linux,
+D3D12 on Windows, or WebGPU in the browser.
 
 ![velo-gpu D3D12 showcase](assets/showcase.gif)
 
@@ -12,7 +12,7 @@ text and the logo in one instanced draw per lane.
 
 ## Requirements
 
-Velocodex **0.3.0 Alpha or newer**.
+Velocodex **0.3.1 Alpha or newer**.
 
 ## Installation
 
@@ -53,6 +53,7 @@ value, never a crash.
 | `pkg:velo-gpu/vulkan_glyph` | quads and text in one Vulkan pass |
 | `pkg:velo-gpu/vulkan_swapchain` | Vulkan window present for X11 and Wayland |
 | `pkg:velo-gpu/d3d12` | D3D12 window, present and input on Windows |
+| `pkg:velo-gpu/webgpu` | WebGPU 3D in the browser (wasm32) |
 
 ## pkg:velo-gpu/gpu
 
@@ -104,9 +105,11 @@ Window present on Linux, for X11 and Wayland.
   `vk_swapchain_open_wayland(display, surface, w, h)` open the
   window surface.
 - `vk_swapchain_present(sc, r, g, b, instances, count)` presents one
-  frame of quads; `vk_swapchain_present_glyphs(...)` adds text.
-  Bump `atlas_version` when the glyph atlas changes and it
-  re-uploads itself.
+  frame of quads; `vk_swapchain_present_glyphs(...)` adds text and
+  `vk_swapchain_present_glyphs_image(...)` adds an RGBA image lane,
+  the same shape as the D3D12 present. Bump `atlas_version` /
+  `image_version` when the contents change and they re-upload
+  themselves.
 - `vk_swapchain_resize(sc, w, h)` and `vk_swapchain_close(sc)`.
 - No display or no present queue is a clean error, never a crash.
 
@@ -126,11 +129,52 @@ Window, present and input on Windows.
   per-frame fields.
 - Off Windows every open fails cleanly instead of crashing.
 
+## pkg:velo-gpu/webgpu
+
+Real 3D in the browser, from pure Velo. Compile for `wasm32`
+and run in a Web Worker; the scene — meshes, matrices, camera,
+animation, draw list — is Velocodex, and the page is a thin
+presenter that owns the WebGPU device, depth buffer and WGSL
+pipeline.
+
+```velo
+import "pkg:velo-gpu/webgpu"
+
+var gpu = webgpu_open(960, 600, "Velocity 3D")
+var cube = webgpu_add_mesh(gpu, mesh_cube(1.0))
+webgpu_camera(gpu, 0.0, 2.0, 6.0, 0.0, 0.0, 0.0, 55.0)
+while webgpu_frame(gpu):
+    var t = float(gpu.time_ms) / 1000.0
+    webgpu_clear(gpu, 0.05, 0.07, 0.12)
+    webgpu_draw_trs(gpu, cube, 0.0, 0.0, 0.0, t, t * 1.3, 0.0,
+                    1.0, 1.0, 1.0, 0.31, 0.36, 1.0)
+    if not webgpu_present(gpu):
+        panic(gpu.error)
+webgpu_close(gpu)
+```
+
+- Meshes are generated in Velo — `mesh_cube`, `mesh_sphere`,
+  `mesh_torus`, `mesh_cone`, `mesh_plane`, or your own with
+  `mesh_new` — uploaded once, then drawn by id each frame.
+- Matrices are column-major `Mat4`: `mat_trs`, `mat_perspective`
+  (WebGPU clip space), `mat_look_at`, rotations and `mat_mul`.
+- `webgpu_frame` waits for the host tick (time, mouse, keys);
+  `webgpu_draw` / `webgpu_draw_trs` queue the frame;
+  `webgpu_present` sends it. One directional light with
+  specular and rim shading, depth-tested and back-face culled.
+- Off `wasm32` there is no browser host, so `webgpu_open` fails
+  cleanly with a pointer to the native backend; the mesh and
+  matrix half is testable on every target.
+- A full animated demo lives in `examples/webgpu-3d` in the
+  packages workspace: the Velocodex atom in 3D, served by a
+  pure-Velo HTTP server.
+
 ## Scope
 
 - Pure Velo throughout: no C shim, no extra toolchain.
-- The core is target-independent; Vulkan covers Linux and D3D12
-  covers Windows behind the same contract.
+- The core is target-independent; Vulkan covers Linux, D3D12
+  covers Windows and WebGPU covers the browser (wasm32)
+  behind the same contract.
 - Text shaping belongs to `velo-ui`; this package presents the
   glyphs it produces.
 
