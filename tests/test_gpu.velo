@@ -1,0 +1,89 @@
+import "../src/gpu"
+
+var passed = 0
+
+dfn check(cond: Bool, msg: Str) -> Unit:
+    if not cond:
+        panic("FAIL: " + msg)
+    passed = passed + 1
+
+// layout
+check(gpu_align_up(1, 256) == 256, "align up")
+check(gpu_align_up(256, 256) == 256, "align exact")
+check(gpu_align_up(10, 3) == 0 - 1, "align non-pow2 rejected")
+check(gpu_row_pitch(100, FMT_RGBA8_UNORM) == 512, "row pitch 256-aligned")
+check(gpu_copy_pitch(100, FMT_RGBA8_UNORM) == 400, "copy pitch 4-aligned")
+check(gpu_row_pitch(0, FMT_RGBA8_UNORM) == 0 - 1, "row pitch rejects 0")
+
+// descriptor validation, fail-closed before any device
+check(gpu_validate_buffer(1024, BUF_VERTEX | BUF_COPY_DST, MEM_DEVICE) == ERR_NONE, "buffer ok")
+check(gpu_validate_buffer(0, BUF_VERTEX, MEM_DEVICE) == ERR_INVALID_DESC, "buffer size 0")
+check(gpu_validate_buffer(64, 0, MEM_DEVICE) == ERR_INVALID_USAGE, "buffer no usage")
+check(gpu_validate_buffer(64, BUF_MAP_READ | BUF_MAP_WRITE, MEM_HOST_VISIBLE) == ERR_INVALID_USAGE, "map r+w illegal")
+check(gpu_validate_buffer(24, BUF_UNIFORM, MEM_DEVICE) == ERR_UNALIGNED, "uniform needs 16-align")
+check(gpu_validate_texture(TextureDesc(256, 256, FMT_RGBA8_SRGB, 9, 1, TEX_SAMPLED | TEX_RENDER)) == ERR_NONE, "texture ok")
+check(gpu_validate_texture(TextureDesc(256, 256, FMT_RGBA8_SRGB, 1, 2, TEX_RENDER)) == ERR_INVALID_DESC, "samples 2 illegal")
+check(gpu_validate_texture(TextureDesc(8, 8, FMT_RGBA8_UNORM, 6, 1, TEX_SAMPLED)) == ERR_INVALID_DESC, "mips too deep")
+check(gpu_err_name(ERR_DEVICE_LOST) == "DeviceLost", "error name")
+
+// generational handles: stale and double release are errors
+var leases = lease_new(7)
+var h1 = lease_acquire(leases)
+check(lease_valid(leases, h1), "handle live")
+check(lease_release(leases, h1) == ERR_NONE, "release ok")
+check(lease_release(leases, h1) == ERR_INVALID_HANDLE, "double release rejected")
+var h2 = lease_acquire(leases)
+check(h2.slot == h1.slot and h2.gen != h1.gen, "slot recycled with new gen")
+check(not lease_valid(leases, h1), "stale handle invalid")
+check(leases.live_count == 1, "live count")
+
+// frame ring locks slots until their fence completes
+var ring = ring_new(2)
+var s0 = ring_acquire(ring, 0)
+ring_submit(ring, s0, 10)
+var s1 = ring_acquire(ring, 0)
+ring_submit(ring, s1, 11)
+check(ring_acquire(ring, 0) == 0 - 1, "ring full while in flight")
+check(ring_acquire(ring, 10) == s0, "slot frees at its fence")
+
+// LRU cache: byte budget, explicit eviction, touch on get
+var cache = cache_new(100)
+check(cache_put(cache, 1, 60) == 0, "cache put 1")
+check(cache_put(cache, 2, 60) == 1, "cache evicts LRU")
+check(not cache_get(cache, 1), "evicted key gone")
+check(cache_get(cache, 2), "survivor present")
+check(cache_put(cache, 3, 101) == 0 - 1, "oversize never fits")
+
+// sim backend: full contract walk
+var dev = sim_new()
+var tex = sim_create_texture(dev, TextureDesc(320, 200, FMT_BGRA8_SRGB, 1, 1, TEX_RENDER))
+check(not handle_is_null(tex), "sim texture")
+var buf = sim_create_buffer(dev, 4096, BUF_VERTEX | BUF_COPY_DST, MEM_DEVICE)
+check(not handle_is_null(buf), "sim buffer")
+var bad = sim_create_buffer(dev, 0, BUF_VERTEX, MEM_DEVICE)
+check(handle_is_null(bad) and dev.last_error == ERR_INVALID_DESC, "sim rejects bad desc")
+check(sim_draw(dev, 3) == ERR_ENCODER_FAILED, "draw outside pass rejected")
+check(sim_begin_encoder(dev) == ERR_NONE, "begin encoder")
+check(sim_begin_render(dev, buf) == ERR_INVALID_HANDLE, "render into buffer rejected")
+check(sim_begin_render(dev, tex) == ERR_NONE, "begin render")
+check(sim_draw(dev, 3) == ERR_NONE, "draw")
+check(sim_finish(dev) == 0, "finish inside pass rejected")
+check(sim_end_render(dev) == ERR_NONE, "end render")
+var cmd = sim_finish(dev)
+check(cmd == 1, "finish")
+var fence = sim_submit(dev, cmd)
+check(fence == 1, "submit fence exact")
+check(not sim_poll_fence(dev, fence), "fence pending")
+sim_complete_fence(dev, fence)
+check(sim_poll_fence(dev, fence), "fence complete")
+check(sim_destroy(dev, tex) == ERR_NONE, "destroy texture")
+check(sim_destroy(dev, tex) == ERR_INVALID_HANDLE, "double destroy rejected")
+
+// fault injection + device loss fail closed
+sim_fail_next(dev, ERR_OUT_OF_MEMORY)
+var oom = sim_create_buffer(dev, 64, BUF_STORAGE, MEM_DEVICE)
+check(handle_is_null(oom) and dev.last_error == ERR_OUT_OF_MEMORY, "fault injection")
+sim_lose_device(dev)
+check(sim_begin_encoder(dev) == ERR_DEVICE_LOST, "lost device fails closed")
+
+println("velo-gpu PASS " + str(passed) + " checks, trace ops=" + str(len(dev.trace)))

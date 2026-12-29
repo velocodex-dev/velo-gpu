@@ -1,0 +1,2223 @@
+// velo-gpu Direct3D 12 backend structure (Windows).
+//
+// Descriptor layouts + validation, fail-closed device open, the
+// command-list/DXGI-swapchain present path, and the instanced
+// quad lane below are implemented for windows_x64. The
+// shape mirrors
+// the Vulkan backend: @dlopen("d3d12.dll") + @dlsym at runtime, no
+// headers, no C shim, no link-time dependency, struct layouts
+// written out by hand from the D3D12 API contract.
+//
+// On non-Windows the dlopen fails and d3d12_open returns
+// ERR_NO_DEVICE cleanly (tested on Linux).
+
+import "gpu.velo"
+import "std:math"
+
+// DXGI_FORMAT values used by the lane contract.
+const DXGI_FORMAT_R8G8B8A8_UNORM = 28
+const DXGI_FORMAT_B8G8R8A8_UNORM = 87
+const DXGI_FORMAT_R8G8B8A8_UNORM_SRGB = 29
+const DXGI_FORMAT_B8G8R8A8_UNORM_SRGB = 91
+
+// D3D12_RESOURCE_DIMENSION_TEXTURE2D / flags / heap types.
+const D3D12_DIMENSION_TEXTURE2D = 3
+const D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET = 1
+const D3D12_HEAP_TYPE_DEFAULT = 1
+const D3D12_HEAP_TYPE_UPLOAD = 2
+const D3D12_HEAP_TYPE_READBACK = 3
+const D3D12_RESOURCE_STATE_RENDER_TARGET = 4
+const D3D12_RESOURCE_STATE_COPY_SOURCE = 2048
+const D3D12_COMMAND_LIST_TYPE_DIRECT = 0
+const D3D12_DESCRIPTOR_HEAP_TYPE_RTV = 2
+const D3D12_FEATURE_LEVEL_11_0 = 45056
+
+dfn d3d12_dxgi_format(fmt: Int) -> Int:
+    if fmt == FMT_RGBA8_UNORM:
+        return DXGI_FORMAT_R8G8B8A8_UNORM
+    if fmt == FMT_BGRA8_SRGB:
+        return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+    return 0
+
+// D3D12_RESOURCE_DESC as 14 u32 words (56 bytes, LP64 layout):
+//   0 Dimension, 4 pad, 8 Alignment u64, 16 Width u64,
+//   24 Height, 28 DepthOrArraySize u16 | MipLevels u16,
+//   32 Format, 36 SampleDesc.Count, 40 SampleDesc.Quality,
+//   44 Layout, 48 Flags, 52 pad.
+// Returns empty when the contract descriptor is invalid
+// (fail-closed before any device call, same as the sim/Vulkan).
+dfn d3d12_resource_desc(desc: TextureDesc) -> [Int]:
+    var empty = make_array(0, 0)
+    if gpu_validate_texture(desc) != ERR_NONE:
+        return empty
+    var fmt = d3d12_dxgi_format(desc.format)
+    if fmt == 0:
+        return empty
+    var words = make_array(14, 0)
+    words[0] = D3D12_DIMENSION_TEXTURE2D
+    words[4] = desc.width
+    words[6] = desc.height
+    words[7] = 1 | (desc.mips << 16)
+    words[8] = fmt
+    words[9] = desc.samples
+    if (desc.usage & TEX_RENDER) != 0:
+        words[12] = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+    return words
+
+// D3D12_COMMAND_QUEUE_DESC as 5 u32 words (20 bytes):
+// Type, Priority, Flags, NodeMask, pad.
+dfn d3d12_queue_desc() -> [Int]:
+    var words = make_array(5, 0)
+    words[0] = D3D12_COMMAND_LIST_TYPE_DIRECT
+    return words
+
+// D3D12_DESCRIPTOR_HEAP_DESC as 5 u32 words (20 bytes):
+// Type, NumDescriptors, Flags, NodeMask, pad.
+dfn d3d12_rtv_heap_desc(count: Int) -> [Int]:
+    var words = make_array(5, 0)
+    words[0] = D3D12_DESCRIPTOR_HEAP_TYPE_RTV
+    words[1] = count
+    return words
+
+struct D3d12Gpu:
+    lib: Int
+    device: Int
+    last_error: Int
+    feature_level: Int
+
+// Open d3d12.dll and create a device at feature level 11_0.
+dfn d3d12_open() -> D3d12Gpu:
+    var d = D3d12Gpu(0, 0, ERR_NONE, 0)
+    var lib = @dlopen("d3d12.dll")
+    [unlock-memory-partial]:
+        d.lib = @pbits(lib)
+    if d.lib == 0:
+        d.last_error = ERR_NO_DEVICE
+        return d
+    var create = @dlsym(lib, "D3D12CreateDevice")
+    var create_bits = 0
+    [unlock-memory-partial]:
+        create_bits = @pbits(create)
+    if create_bits == 0:
+        d.last_error = ERR_NO_DEVICE
+        return d
+    // IID_ID3D12Device {189819f1-1db6-4b57-be54-1821339b85f7}
+    var iid = @alloc(16)
+    [unlock-memory-partial]:
+        @memset(iid, 0, 16)
+        @store_u32(iid, 412621297)
+        @store_u32(@pfrombits(@pbits(iid) + 4), 1264000438)
+        @store_u32(@pfrombits(@pbits(iid) + 8), 555242686)
+        @store_u32(@pfrombits(@pbits(iid) + 12), 4152728371)
+    var out = @alloc(8)
+    [unlock-memory-partial]:
+        @memset(out, 0, 8)
+    var hr = 0
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(create_bits), 0, D3D12_FEATURE_LEVEL_11_0, iid, out)
+    hr = _d12_u32(hr)
+    if hr != 0:
+        d.last_error = ERR_NO_DEVICE
+        return d
+    [unlock-memory-partial]:
+        d.device = @load_u64(out)
+    d.feature_level = D3D12_FEATURE_LEVEL_11_0
+    d.last_error = ERR_NONE
+    return d
+
+// ---- command list + DXGI swapchain present path (Windows) ----
+//
+// A real present path in the same shape as the Vulkan swapchain:
+// Win32 window (DefWindowProcA as the window procedure, so no C
+// callback is needed), DXGI factory, flip-discard swapchain with
+// two buffers, RTV descriptor heap, one direct command allocator +
+// graphics command list, and a fence + event waited every frame.
+// Each present records PRESENT -> RENDER_TARGET barrier, clears
+// the back buffer, barriers back to PRESENT, executes, presents
+// with vsync, then signals and waits the fence, so frame N+1 never
+// records over work still in flight.
+//
+// COM calls go through the vtable by index (layouts written from
+// the D3D12/DXGI API contract). D3D12 Create* calls validate the
+// riid exactly and reject IID_IUnknown with E_INVALIDARG
+// (0x80070057, observed on real Windows hardware), so every
+// Create* below passes the exact interface IID. The DXGI factory
+// comes from CreateDXGIFactory2: CreateDXGIFactory1 cannot create
+// an IDXGIFactory2. IDXGISwapChain3 is queried for the
+// authoritative back-buffer index, with a deterministic toggle as
+// fallback. Every stage records its name in last_stage so a
+// failure log says exactly which call returned the HRESULT.
+//
+// The clear present path is proven on real Windows hardware
+// (90 frames, RTX 3050). Off Windows every entry point here is a
+// clean NoDevice.
+
+const D3D12_STATE_PRESENT = 0
+const DXGI_USAGE_RENDER_TARGET_OUTPUT = 32
+const DXGI_SWAP_EFFECT_FLIP_DISCARD = 4
+const DXGI_MWA_NO_ALT_ENTER = 2
+
+struct D3d12Swapchain:
+    device: Int
+    queue: Int
+    factory: Int
+    swapchain: Int
+    swapchain3: Int
+    rtv_heap: Int
+    rtv_size: Int
+    rtv_start: Int
+    buffer0: Int
+    buffer1: Int
+    allocator: Int
+    list: Int
+    fence: Int
+    fence_event: Int
+    fence_value: Int
+    hwnd: Int
+    width: Int
+    height: Int
+    frame_index: Int
+    presented: Int
+    last_error: Int
+    last_hr: Int
+    last_stage: Str
+    adapter_name: Str
+    peek_fn: Int
+    translate_fn: Int
+    dispatch_fn: Int
+    wait_fn: Int
+    scratch_color: Int
+    scratch_barrier: Int
+    scratch_slot: Int
+    scratch_msg: Int
+    quad_root: Int
+    quad_pso: Int
+    quad_vb: Int
+    quad_capacity: Int
+    quad_vb_view: Int
+    quad_viewport: Int
+    quad_scissor: Int
+    quad_constants: Int
+    input_mouse_x: Int
+    input_mouse_y: Int
+    input_clicked: Bool
+    input_click_x: Int
+    input_click_y: Int
+    input_keys: Str
+    input_backspace: Int
+    input_closed: Bool
+    glyph_root: Int
+    glyph_pso: Int
+    glyph_vb: Int
+    glyph_capacity: Int
+    glyph_vb_view: Int
+    glyph_atlas: Int
+    glyph_heap: Int
+    glyph_srv_gpu: Int
+    glyph_atlas_w: Int
+    glyph_atlas_h: Int
+    glyph_atlas_version: Int
+    srv_size: Int
+    image_texture: Int
+    image_w: Int
+    image_h: Int
+    image_version: Int
+    image_srv_gpu: Int
+    image_vb: Int
+    image_capacity: Int
+    image_vb_view: Int
+
+dfn _d12_zero(n: Int) -> Ptr:
+    var p = @alloc(n)
+    [unlock-memory-partial]:
+        @memset(p, 0, n)
+    return p
+
+dfn _d12_w32(p: Ptr, off: Int, v: Int) -> Unit:
+    [unlock-memory-partial]:
+        @store_u32(@pfrombits(@pbits(p) + off), v)
+
+dfn _d12_w64(p: Ptr, off: Int, v: Int) -> Unit:
+    [unlock-memory-partial]:
+        @store_u64(@pfrombits(@pbits(p) + off), v)
+
+dfn _d12_r64(p: Ptr, off: Int) -> Int:
+    var v = 0
+    [unlock-memory-partial]:
+        v = @load_u64(@pfrombits(@pbits(p) + off))
+    return v
+
+dfn _d12_bits(p: Ptr) -> Int:
+    var v = 0
+    [unlock-memory-partial]:
+        v = @pbits(p)
+    return v
+
+// Win32/COM 32-bit returns (HRESULT, UINT, BOOL, DWORD) only
+// define EAX; the upper half of RAX is unspecified, so every
+// such return is masked before it is compared or used as an
+// index/offset. An unmasked GetCurrentBackBufferIndex or
+// descriptor increment size would turn into a wild RTV handle.
+dfn _d12_u32(v: Int) -> Int:
+    return v & 4294967295
+
+dfn _d12_sym(lib: Ptr, name: Str) -> Int:
+    return _d12_bits(@dlsym(lib, name))
+
+dfn _d12_cstr(s: Str) -> Ptr:
+    var buf = _d12_zero(len(s) + 1)
+    var i = 0
+    while i < len(s):
+        [unlock-memory-partial]:
+            @store_u8(@pfrombits(@pbits(buf) + i), s[i])
+        i = i + 1
+    return buf
+
+// GUID as four little-endian u32 words.
+dfn _d12_guid(a: Int, b: Int, c: Int, d: Int) -> Ptr:
+    var p = _d12_zero(16)
+    _d12_w32(p, 0, a)
+    _d12_w32(p, 4, b)
+    _d12_w32(p, 8, c)
+    _d12_w32(p, 12, d)
+    return p
+
+dfn _d12_iid_unknown() -> Ptr:
+    // {00000000-0000-0000-c000-000000000046}
+    return _d12_guid(0, 0, 192, 1174405120)
+
+// Exact interface IIDs for the D3D12 Create* calls (see above).
+dfn _d12_iid_queue() -> Ptr:
+    // ID3D12CommandQueue {0ec870a6-5d7e-4c22-8cfc-5baae07616ed}
+    return _d12_guid(248017062, 1277320574, 2858155148, 3977672416)
+
+dfn _d12_iid_heap() -> Ptr:
+    // ID3D12DescriptorHeap {8efb471d-616c-4f49-90f7-127bb763fa51}
+    return _d12_guid(2398832413, 1330209132, 2064840592, 1375364023)
+
+dfn _d12_iid_resource() -> Ptr:
+    // ID3D12Resource {696442be-a72e-4059-bc79-5b5c98040fad}
+    return _d12_guid(1768178366, 1079617326, 1549498812, 2903442584)
+
+dfn _d12_iid_allocator() -> Ptr:
+    // ID3D12CommandAllocator {6102dee4-af59-4b09-b999-b44d73f09b24}
+    return _d12_guid(1627578084, 1258925913, 1303681465, 614199411)
+
+dfn _d12_iid_list() -> Ptr:
+    // ID3D12GraphicsCommandList {5b160d0f-ac1b-4185-8ba8-b3ae42a5a455}
+    return _d12_guid(1528171791, 1099279387, 2931009675, 1436853570)
+
+dfn _d12_iid_fence() -> Ptr:
+    // ID3D12Fence {0a753dcf-c4d8-4b91-adf6-be5a60d95a76}
+    return _d12_guid(175455695, 1267844312, 1522464429, 1985665376)
+
+// vtable slot address of a COM object.
+dfn _d12_vt(obj: Int, index: Int) -> Int:
+    var slot_fn = 0
+    [unlock-memory-partial]:
+        var vtbl = @load_u64(@pfrombits(obj))
+        slot_fn = @load_u64(@pfrombits(vtbl + 8 * index))
+    return slot_fn
+
+dfn _d12_release(obj: Int) -> Unit:
+    if obj != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(_d12_vt(obj, 2)), obj)
+
+dfn d3d12_swapchain_empty() -> D3d12Swapchain:
+    return D3d12Swapchain(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ERR_NO_DEVICE, 0, "init", "", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, "", 0, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 - 1, 0, 0, 0, 0, 0 - 1, 0, 0, 0, 0)
+
+// Open a window + D3D12 device + queue + flip-discard swapchain.
+// Fail-closed: on any failure last_error/last_hr say why and no
+// present is possible. Off Windows the first dlopen fails cleanly.
+dfn d3d12_swapchain_open(width: Int, height: Int, title: Str) -> D3d12Swapchain:
+    var sc = d3d12_swapchain_empty()
+    if width <= 0 or height <= 0 or width > 16384 or height > 16384:
+        sc.last_error = ERR_INVALID_DESC
+        return sc
+    sc.width = width
+    sc.height = height
+    sc.last_stage = "D3D12CreateDevice"
+    var gpu = d3d12_open()
+    if gpu.device == 0:
+        sc.last_error = ERR_NO_DEVICE
+        return sc
+    sc.device = gpu.device
+    var out = _d12_zero(8)
+    var hr = 0
+    // command queue (ID3D12Device::CreateCommandQueue, slot 8;
+    // ID3D12Device inherits ID3D12Object only, no GetDevice slot,
+    // so GetNodeCount is 7 and every device slot is one lower
+    // than a DeviceChild-derived count. Slot 9 is
+    // CreateCommandAllocator, which read the desc pointer as a
+    // command-list type and returned E_INVALIDARG on hardware.)
+    sc.last_stage = "CreateCommandQueue[8]"
+    var qdesc = _d12_zero(20)
+    _d12_w32(qdesc, 0, D3D12_COMMAND_LIST_TYPE_DIRECT)
+    _d12_w64(out, 0, 0)
+    var queue_fn = _d12_vt(sc.device, 8)
+    var iid_queue = _d12_iid_queue()
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(queue_fn), sc.device, qdesc, iid_queue, out)
+    hr = _d12_u32(hr)
+    sc.last_hr = hr
+    if hr != 0:
+        sc.last_error = ERR_NO_DEVICE
+        return sc
+    sc.queue = _d12_r64(out, 0)
+    // Win32 window: DefWindowProcA doubles as the window procedure.
+    sc.last_stage = "CreateWindowExA"
+    var user32 = @dlopen("user32.dll")
+    var kernel32 = @dlopen("kernel32.dll")
+    if _d12_bits(user32) == 0 or _d12_bits(kernel32) == 0:
+        sc.last_error = ERR_NO_DEVICE
+        return sc
+    var defproc = _d12_sym(user32, "DefWindowProcA")
+    var register_class = _d12_sym(user32, "RegisterClassExA")
+    var create_window = _d12_sym(user32, "CreateWindowExA")
+    var show_window = _d12_sym(user32, "ShowWindow")
+    var load_cursor = _d12_sym(user32, "LoadCursorA")
+    var set_cursor = _d12_sym(user32, "SetCursor")
+    var adjust_rect = _d12_sym(user32, "AdjustWindowRectEx")
+    // Per-monitor DPI awareness before any window exists, so
+    // client pixels, swapchain pixels, and mouse coordinates are
+    // the same space (no DWM bitmap scaling of input).
+    var dpi_ctx = _d12_sym(user32, "SetProcessDpiAwarenessContext")
+    if dpi_ctx != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(dpi_ctx), 0 - 4)
+    else:
+        var dpi_aware = _d12_sym(user32, "SetProcessDPIAware")
+        if dpi_aware != 0:
+            [unlock-memory-partial]:
+                @call_ptr(@pfrombits(dpi_aware))
+    var get_module = _d12_sym(kernel32, "GetModuleHandleA")
+    var create_event = _d12_sym(kernel32, "CreateEventA")
+    if defproc == 0 or register_class == 0 or create_window == 0 or get_module == 0 or create_event == 0:
+        sc.last_error = ERR_NO_DEVICE
+        return sc
+    var instance = 0
+    [unlock-memory-partial]:
+        instance = @call_ptr(@pfrombits(get_module), 0)
+    var class_name = _d12_cstr("velo-d3d12-window")
+    var wc = _d12_zero(80)
+    _d12_w32(wc, 0, 80)
+    _d12_w64(wc, 8, defproc)
+    _d12_w64(wc, 24, instance)
+    // hCursor (offset 40): IDC_ARROW. A null class cursor leaves
+    // the inherited busy/app-starting spinner up forever, since
+    // DefWindowProc WM_SETCURSOR has nothing to set.
+    var arrow = 0
+    if load_cursor != 0:
+        [unlock-memory-partial]:
+            arrow = @call_ptr(@pfrombits(load_cursor), 0, 32512)
+    _d12_w64(wc, 40, arrow)
+    _d12_w64(wc, 64, _d12_bits(class_name))
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(register_class), wc)
+    var title_buf = _d12_cstr(title)
+    var style = 282001408
+    // width/height are the CLIENT size: inflate to the outer
+    // window rect, otherwise the client area is smaller than the
+    // swapchain, DXGI stretches the frame, and mouse client
+    // coordinates land offset from the UI they click.
+    var outer_w = width
+    var outer_h = height
+    if adjust_rect != 0:
+        var rect = _d12_zero(16)
+        _d12_w32(rect, 8, width)
+        _d12_w32(rect, 12, height)
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(adjust_rect), rect, style, 0, 0)
+        var left = 0
+        var top = 0
+        var right = 0
+        var bottom = 0
+        [unlock-memory-partial]:
+            left = @load_u32(rect)
+            top = @load_u32(@pfrombits(@pbits(rect) + 4))
+            right = @load_u32(@pfrombits(@pbits(rect) + 8))
+            bottom = @load_u32(@pfrombits(@pbits(rect) + 12))
+        if left >= 2147483648:
+            left = left - 4294967296
+        if top >= 2147483648:
+            top = top - 4294967296
+        outer_w = right - left
+        outer_h = bottom - top
+    [unlock-memory-partial]:
+        sc.hwnd = @call_ptr(@pfrombits(create_window), 0, class_name, title_buf, style, 100, 100, outer_w, outer_h, 0, 0, instance, 0)
+    if sc.hwnd == 0:
+        sc.last_error = ERR_NO_DEVICE
+        return sc
+    if show_window != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(show_window), sc.hwnd, 5)
+    if set_cursor != 0 and arrow != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(set_cursor), arrow)
+    // cache the message/wait entry points and allocate the
+    // per-frame scratch once: no @dlopen/@alloc churn inside
+    // the present loop, so nothing can be reclaimed or aliased
+    // between recording and execution.
+    sc.peek_fn = _d12_sym(user32, "PeekMessageA")
+    sc.translate_fn = _d12_sym(user32, "TranslateMessage")
+    sc.dispatch_fn = _d12_sym(user32, "DispatchMessageA")
+    sc.wait_fn = _d12_sym(kernel32, "WaitForSingleObject")
+    sc.scratch_color = _d12_bits(_d12_zero(16))
+    sc.scratch_barrier = _d12_bits(_d12_zero(32))
+    sc.scratch_slot = _d12_bits(_d12_zero(8))
+    sc.scratch_msg = _d12_bits(_d12_zero(48))
+    _d12_pump_messages(sc)
+    // DXGI factory (IDXGIFactory2) + adapter name for diagnostics.
+    sc.last_stage = "CreateDXGIFactory2"
+    var dxgi = @dlopen("dxgi.dll")
+    if _d12_bits(dxgi) == 0:
+        sc.last_error = ERR_NO_DEVICE
+        return sc
+    var create_factory2 = _d12_sym(dxgi, "CreateDXGIFactory2")
+    var create_factory1 = _d12_sym(dxgi, "CreateDXGIFactory1")
+    if create_factory2 == 0 and create_factory1 == 0:
+        sc.last_error = ERR_NO_DEVICE
+        return sc
+    // IID_IDXGIFactory2 {50c83a1c-e072-4c48-87b0-3630fa36a6d0}
+    var iid_factory = _d12_guid(1355299356, 1279844466, 808890503, 3500553978)
+    _d12_w64(out, 0, 0)
+    if create_factory2 != 0:
+        [unlock-memory-partial]:
+            hr = @call_ptr(@pfrombits(create_factory2), 0, iid_factory, out)
+        hr = _d12_u32(hr)
+    else:
+        sc.last_stage = "CreateDXGIFactory1"
+        [unlock-memory-partial]:
+            hr = @call_ptr(@pfrombits(create_factory1), iid_factory, out)
+        hr = _d12_u32(hr)
+    sc.last_hr = hr
+    if hr != 0:
+        sc.last_error = ERR_NO_DEVICE
+        return sc
+    sc.factory = _d12_r64(out, 0)
+    _d12_w64(out, 0, 0)
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_d12_vt(sc.factory, 12)), sc.factory, 0, out)
+    hr = _d12_u32(hr)
+    if hr == 0:
+        var adapter = _d12_r64(out, 0)
+        if adapter != 0:
+            var adesc = _d12_zero(312)
+            [unlock-memory-partial]:
+                hr = @call_ptr(@pfrombits(_d12_vt(adapter, 10)), adapter, adesc)
+            hr = _d12_u32(hr)
+            if hr == 0:
+                var chars = make_array(0, 0)
+                var ci = 0
+                while ci < 128:
+                    var ch = 0
+                    [unlock-memory-partial]:
+                        ch = @load_u16(@pfrombits(@pbits(adesc) + 2 * ci))
+                    if ch == 0:
+                        ci = 128
+                    else:
+                        if ch < 128:
+                            push(chars, ch)
+                        ci = ci + 1
+                sc.adapter_name = str_from_bytes(chars)
+            _d12_release(adapter)
+    // swapchain (IDXGIFactory2::CreateSwapChainForHwnd, slot 15)
+    sc.last_stage = "CreateSwapChainForHwnd[15]"
+    var sdesc = _d12_zero(48)
+    _d12_w32(sdesc, 0, width)
+    _d12_w32(sdesc, 4, height)
+    _d12_w32(sdesc, 8, DXGI_FORMAT_B8G8R8A8_UNORM)
+    _d12_w32(sdesc, 16, 1)
+    _d12_w32(sdesc, 24, DXGI_USAGE_RENDER_TARGET_OUTPUT)
+    _d12_w32(sdesc, 28, 2)
+    _d12_w32(sdesc, 36, DXGI_SWAP_EFFECT_FLIP_DISCARD)
+    _d12_w64(out, 0, 0)
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_d12_vt(sc.factory, 15)), sc.factory, sc.queue, sc.hwnd, sdesc, 0, 0, out)
+    hr = _d12_u32(hr)
+    sc.last_hr = hr
+    if hr != 0:
+        sc.last_error = ERR_NO_DEVICE
+        return sc
+    sc.swapchain = _d12_r64(out, 0)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(_d12_vt(sc.factory, 8)), sc.factory, sc.hwnd, DXGI_MWA_NO_ALT_ENTER)
+    // IDXGISwapChain3 for the authoritative back-buffer index.
+    // {94d99bdb-f1f8-4ab0-b2c6-7ae0a17cf6b1}
+    var iid_sc3 = _d12_guid(2497289179, 1253110264, 3766142642, 2985720993)
+    _d12_w64(out, 0, 0)
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_d12_vt(sc.swapchain, 0)), sc.swapchain, iid_sc3, out)
+    hr = _d12_u32(hr)
+    if hr == 0:
+        sc.swapchain3 = _d12_r64(out, 0)
+    // RTV descriptor heap (CreateDescriptorHeap slot 14,
+    // GetDescriptorHandleIncrementSize slot 15)
+    sc.last_stage = "CreateDescriptorHeap[14]"
+    var hdesc = _d12_zero(20)
+    _d12_w32(hdesc, 0, D3D12_DESCRIPTOR_HEAP_TYPE_RTV)
+    _d12_w32(hdesc, 4, 2)
+    _d12_w64(out, 0, 0)
+    var heap_fn = _d12_vt(sc.device, 14)
+    var iid_heap = _d12_iid_heap()
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(heap_fn), sc.device, hdesc, iid_heap, out)
+    hr = _d12_u32(hr)
+    sc.last_hr = hr
+    if hr != 0:
+        sc.last_error = ERR_NO_DEVICE
+        return sc
+    sc.rtv_heap = _d12_r64(out, 0)
+    var incr_fn = _d12_vt(sc.device, 15)
+    [unlock-memory-partial]:
+        sc.rtv_size = _d12_u32(@call_ptr(@pfrombits(incr_fn), sc.device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV))
+    // GetCPUDescriptorHandleForHeapStart (slot 9: IUnknown 0-2,
+    // ID3D12Object 3-6, ID3D12DeviceChild::GetDevice 7,
+    // GetDesc 8) returns the handle struct by value through a
+    // hidden out-pointer: call it as (this, out) and read the
+    // pointer-sized handle from out. Calling it as (this) and
+    // reading RAX access-violates on hardware. The same
+    // inheritance puts allocator Reset at 8, list Close/Reset
+    // at 9/10, ResourceBarrier at 26, OMSetRenderTargets at
+    // 46, ClearRenderTargetView at 48, queue
+    // ExecuteCommandLists/Signal at 10/14, and fence
+    // GetCompletedValue/SetEventOnCompletion at 8/9.
+    var handle_out = _d12_zero(8)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(_d12_vt(sc.rtv_heap, 9)), sc.rtv_heap, handle_out)
+    sc.rtv_start = _d12_r64(handle_out, 0)
+    if sc.rtv_size <= 0 or sc.rtv_start == 0:
+        sc.last_error = ERR_NO_DEVICE
+        return sc
+    // back buffers + RTVs (GetBuffer slot 9,
+    // CreateRenderTargetView slot 20)
+    sc.last_stage = "GetBuffer[9]"
+    var buffer_fn = _d12_vt(sc.swapchain, 9)
+    var iid_resource = _d12_iid_resource()
+    var rtv_fn = _d12_vt(sc.device, 20)
+    var bi = 0
+    while bi < 2:
+        _d12_w64(out, 0, 0)
+        [unlock-memory-partial]:
+            hr = @call_ptr(@pfrombits(buffer_fn), sc.swapchain, bi, iid_resource, out)
+        hr = _d12_u32(hr)
+        sc.last_hr = hr
+        if hr != 0:
+            sc.last_error = ERR_NO_DEVICE
+            return sc
+        var buf = _d12_r64(out, 0)
+        if bi == 0:
+            sc.buffer0 = buf
+        else:
+            sc.buffer1 = buf
+        // sRGB RTV view over the UNORM swapchain buffer: shader
+        // output is linear premultiplied and hardware encodes
+        // to sRGB, so alpha coverage blends in linear space
+        // instead of washing edges out in gamma space.
+        var rtv_desc = _d12_zero(24)
+        _d12_w32(rtv_desc, 0, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
+        _d12_w32(rtv_desc, 4, 4)
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(rtv_fn), sc.device, buf, rtv_desc, sc.rtv_start + bi * sc.rtv_size)
+        bi = bi + 1
+    // command allocator (slot 9) + graphics command list (slot 12)
+    sc.last_stage = "CreateCommandAllocator[9]"
+    var alloc_fn = _d12_vt(sc.device, 9)
+    var iid_allocator = _d12_iid_allocator()
+    _d12_w64(out, 0, 0)
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(alloc_fn), sc.device, D3D12_COMMAND_LIST_TYPE_DIRECT, iid_allocator, out)
+    hr = _d12_u32(hr)
+    sc.last_hr = hr
+    if hr != 0:
+        sc.last_error = ERR_NO_DEVICE
+        return sc
+    sc.allocator = _d12_r64(out, 0)
+    sc.last_stage = "CreateCommandList[12]"
+    var list_fn = _d12_vt(sc.device, 12)
+    var iid_list = _d12_iid_list()
+    _d12_w64(out, 0, 0)
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(list_fn), sc.device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, sc.allocator, 0, iid_list, out)
+    hr = _d12_u32(hr)
+    sc.last_hr = hr
+    if hr != 0:
+        sc.last_error = ERR_NO_DEVICE
+        return sc
+    sc.list = _d12_r64(out, 0)
+    sc.last_stage = "CommandListClose"
+    // a fresh command list starts in recording state; close it so
+    // the first present can Reset it like every later frame
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_d12_vt(sc.list, 9)), sc.list)
+    hr = _d12_u32(hr)
+    sc.last_hr = hr
+    if hr != 0:
+        sc.last_error = ERR_NO_DEVICE
+        return sc
+    // fence (CreateFence slot 36) + Win32 event
+    sc.last_stage = "CreateFence[36]"
+    var fence_fn = _d12_vt(sc.device, 36)
+    var iid_fence = _d12_iid_fence()
+    _d12_w64(out, 0, 0)
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(fence_fn), sc.device, 0, 0, iid_fence, out)
+    hr = _d12_u32(hr)
+    sc.last_hr = hr
+    if hr != 0:
+        sc.last_error = ERR_NO_DEVICE
+        return sc
+    sc.fence = _d12_r64(out, 0)
+    [unlock-memory-partial]:
+        sc.fence_event = @call_ptr(@pfrombits(create_event), 0, 0, 0, 0)
+    if sc.fence_event == 0:
+        sc.last_error = ERR_NO_DEVICE
+        return sc
+    sc.frame_index = 0
+    if sc.swapchain3 != 0:
+        [unlock-memory-partial]:
+            sc.frame_index = _d12_u32(@call_ptr(@pfrombits(_d12_vt(sc.swapchain3, 36)), sc.swapchain3))
+    _d12_pump_messages(sc)
+    sc.last_error = ERR_NONE
+    sc.last_hr = 0
+    sc.last_stage = "ready"
+    return sc
+
+dfn _d12_pump_messages(sc: D3d12Swapchain) -> Unit:
+    if sc.peek_fn == 0 or sc.dispatch_fn == 0 or sc.scratch_msg == 0:
+        return
+    var msg: Ptr
+    [unlock-memory-partial]:
+        msg = @pfrombits(sc.scratch_msg)
+    var more = 1
+    var guard = 0
+    while more != 0 and guard < 256:
+        [unlock-memory-partial]:
+            more = _d12_u32(@call_ptr(@pfrombits(sc.peek_fn), msg, 0, 0, 0, 1))
+        if more != 0:
+            _d12_capture_input(sc, msg)
+            if sc.translate_fn != 0:
+                [unlock-memory-partial]:
+                    @call_ptr(@pfrombits(sc.translate_fn), msg)
+            [unlock-memory-partial]:
+                @call_ptr(@pfrombits(sc.dispatch_fn), msg)
+        guard = guard + 1
+
+
+// Record mouse/keyboard from one MSG (x64 layout: hwnd 0,
+// message 8, wParam 16, lParam 24) before dispatch. DefWindowProc
+// still handles the rest; WM_CHAR gives typed text directly.
+dfn _d12_capture_input(sc: D3d12Swapchain, msg: Ptr) -> Unit:
+    var message = 0
+    var wparam = 0
+    var lparam = 0
+    [unlock-memory-partial]:
+        message = @load_u32(@pfrombits(@pbits(msg) + 8))
+        wparam = @load_u64(@pfrombits(@pbits(msg) + 16))
+        lparam = @load_u64(@pfrombits(@pbits(msg) + 24))
+    if message == 512 or message == 513:
+        var mx = lparam & 65535
+        var my = (lparam >> 16) & 65535
+        if mx >= 32768:
+            mx = mx - 65536
+        if my >= 32768:
+            my = my - 65536
+        sc.input_mouse_x = mx
+        sc.input_mouse_y = my
+        if message == 513:
+            sc.input_clicked = true
+            sc.input_click_x = mx
+            sc.input_click_y = my
+    if message == 258:
+        var ch = wparam & 65535
+        if ch >= 32 and ch < 127:
+            sc.input_keys = sc.input_keys + str_from_bytes([ch])
+    if message == 256 and wparam == 8:
+        sc.input_backspace = sc.input_backspace + 1
+    if message == 16 or message == 2 or message == 18:
+        sc.input_closed = true
+
+// Pump pending window messages and record input into the
+// input_* fields (mouse position, click, typed keys, backspace,
+// closed). Call once per frame, read the fields, then clear.
+dfn d3d12_poll_input(sc: D3d12Swapchain) -> Unit:
+    _d12_pump_messages(sc)
+
+dfn d3d12_input_clear(sc: D3d12Swapchain) -> Unit:
+    sc.input_clicked = false
+    sc.input_keys = ""
+    sc.input_backspace = 0
+
+// Wait until the fence reaches value, pumping window messages
+// in 100 ms slices so the window never goes "not responding"
+// while the GPU finishes. False on timeout/error.
+dfn _d12_wait_fence(sc: D3d12Swapchain, value: Int) -> Bool:
+    var tries = 0
+    while tries < 50:
+        var completed = 0
+        [unlock-memory-partial]:
+            completed = @call_ptr(@pfrombits(_d12_vt(sc.fence, 8)), sc.fence)
+        if completed >= value:
+            return true
+        sc.last_stage = "SetEventOnCompletion"
+        var hr = 0
+        [unlock-memory-partial]:
+            hr = @call_ptr(@pfrombits(_d12_vt(sc.fence, 9)), sc.fence, value, sc.fence_event)
+        hr = _d12_u32(hr)
+        sc.last_hr = hr
+        if hr != 0:
+            sc.last_error = ERR_NO_DEVICE
+            return false
+        if sc.wait_fn == 0:
+            sc.last_error = ERR_NO_DEVICE
+            return false
+        var wait_rc = 0
+        [unlock-memory-partial]:
+            wait_rc = _d12_u32(@call_ptr(@pfrombits(sc.wait_fn), sc.fence_event, 100))
+        _d12_pump_messages(sc)
+        tries = tries + 1
+    sc.last_stage = "FenceWaitTimeout"
+    sc.last_error = ERR_NO_DEVICE
+    return false
+
+// Begin one frame: wait the previous fence, reset allocator +
+// list, barrier PRESENT -> RENDER_TARGET, bind + clear the RTV
+// with the color already stashed in scratch_color. The caller
+// records any draw, then _d12_frame_end presents.
+dfn _d12_frame_begin(sc: D3d12Swapchain) -> Bool:
+    var color: Ptr
+    [unlock-memory-partial]:
+        color = @pfrombits(sc.scratch_color)
+    _d12_pump_messages(sc)
+    // never reset the allocator while earlier work may still run
+    if sc.fence_value > 0:
+        if _d12_wait_fence(sc, sc.fence_value) == false:
+            return false
+    // authoritative back-buffer index, re-queried every frame
+    if sc.swapchain3 != 0:
+        [unlock-memory-partial]:
+            sc.frame_index = _d12_u32(@call_ptr(@pfrombits(_d12_vt(sc.swapchain3, 36)), sc.swapchain3))
+    if sc.frame_index != 0 and sc.frame_index != 1:
+        sc.last_stage = "GetCurrentBackBufferIndex"
+        sc.last_error = ERR_NO_DEVICE
+        return false
+    sc.last_stage = "AllocatorReset"
+    var hr = 0
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_d12_vt(sc.allocator, 8)), sc.allocator)
+    hr = _d12_u32(hr)
+    sc.last_hr = hr
+    if hr != 0:
+        sc.last_error = ERR_NO_DEVICE
+        return false
+    sc.last_stage = "CommandListReset"
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_d12_vt(sc.list, 10)), sc.list, sc.allocator, 0)
+    hr = _d12_u32(hr)
+    sc.last_hr = hr
+    if hr != 0:
+        sc.last_error = ERR_NO_DEVICE
+        return false
+    var buffer = sc.buffer0
+    if sc.frame_index == 1:
+        buffer = sc.buffer1
+    var rtv = sc.rtv_start + sc.frame_index * sc.rtv_size
+    // D3D12_RESOURCE_BARRIER (32B) in persistent scratch:
+    // Type, Flags, pResource, Subresource, StateBefore, StateAfter
+    var barrier: Ptr
+    [unlock-memory-partial]:
+        barrier = @pfrombits(sc.scratch_barrier)
+    _d12_w32(barrier, 0, 0)
+    _d12_w32(barrier, 4, 0)
+    _d12_w64(barrier, 8, buffer)
+    _d12_w32(barrier, 16, 4294967295)
+    _d12_w32(barrier, 20, D3D12_STATE_PRESENT)
+    _d12_w32(barrier, 24, D3D12_RESOURCE_STATE_RENDER_TARGET)
+    _d12_w32(barrier, 28, 0)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(_d12_vt(sc.list, 26)), sc.list, 1, barrier)
+    var slot: Ptr
+    [unlock-memory-partial]:
+        slot = @pfrombits(sc.scratch_slot)
+    _d12_w64(slot, 0, rtv)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(_d12_vt(sc.list, 46)), sc.list, 1, slot, 0, 0)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(_d12_vt(sc.list, 48)), sc.list, rtv, color, 0, 0)
+    return true
+
+// End one frame: barrier back to PRESENT, close, execute,
+// present with vsync, signal + wait the fence.
+dfn _d12_frame_end(sc: D3d12Swapchain) -> Bool:
+    var buffer = sc.buffer0
+    if sc.frame_index == 1:
+        buffer = sc.buffer1
+    var barrier: Ptr
+    [unlock-memory-partial]:
+        barrier = @pfrombits(sc.scratch_barrier)
+    _d12_w64(barrier, 8, buffer)
+    var slot: Ptr
+    [unlock-memory-partial]:
+        slot = @pfrombits(sc.scratch_slot)
+    var hr = 0
+    _d12_w32(barrier, 20, D3D12_RESOURCE_STATE_RENDER_TARGET)
+    _d12_w32(barrier, 24, D3D12_STATE_PRESENT)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(_d12_vt(sc.list, 26)), sc.list, 1, barrier)
+    sc.last_stage = "CommandListClose"
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_d12_vt(sc.list, 9)), sc.list)
+    hr = _d12_u32(hr)
+    sc.last_hr = hr
+    if hr != 0:
+        sc.last_error = ERR_NO_DEVICE
+        return false
+    _d12_w64(slot, 0, sc.list)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(_d12_vt(sc.queue, 10)), sc.queue, 1, slot)
+    sc.last_stage = "Present"
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_d12_vt(sc.swapchain, 8)), sc.swapchain, 1, 0)
+    hr = _d12_u32(hr)
+    sc.last_hr = hr
+    if hr != 0:
+        sc.last_error = ERR_NO_DEVICE
+        return false
+    sc.last_stage = "QueueSignal"
+    sc.fence_value = sc.fence_value + 1
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_d12_vt(sc.queue, 14)), sc.queue, sc.fence, sc.fence_value)
+    hr = _d12_u32(hr)
+    sc.last_hr = hr
+    if hr != 0:
+        sc.last_error = ERR_NO_DEVICE
+        return false
+    if _d12_wait_fence(sc, sc.fence_value) == false:
+        return false
+    sc.presented = sc.presented + 1
+    if sc.swapchain3 == 0:
+        sc.frame_index = 1 - sc.frame_index
+    _d12_pump_messages(sc)
+    sc.last_error = ERR_NONE
+    sc.last_hr = 0
+    sc.last_stage = "presented"
+    return true
+
+
+
+// Present one cleared frame. Returns true only when the command
+// list executed, Present succeeded, and the fence completed.
+dfn d3d12_present_clear(sc: D3d12Swapchain, bg_r: Float, bg_g: Float, bg_b: Float) -> Bool:
+    if sc.device == 0 or sc.swapchain == 0 or sc.list == 0 or sc.scratch_color == 0:
+        sc.last_error = ERR_NO_DEVICE
+        return false
+    // stash the clear color into persistent scratch before any
+    // FFI call (Float parameters do not survive long FFI chains)
+    var color: Ptr
+    [unlock-memory-partial]:
+        color = @pfrombits(sc.scratch_color)
+    [unlock-memory-partial]:
+        @store_f32(color, pow(bg_r, 2.2))
+        @store_f32(@pfrombits(sc.scratch_color + 4), pow(bg_g, 2.2))
+        @store_f32(@pfrombits(sc.scratch_color + 8), pow(bg_b, 2.2))
+        @store_f32(@pfrombits(sc.scratch_color + 12), 1.0)
+    if _d12_frame_begin(sc) == false:
+        return false
+    return _d12_frame_end(sc)
+
+// ---- instanced quad lane (the velo-ui frame shape) ----
+//
+// One instance = 10 floats: rect(x,y,w,h) color(r,g,b,a) radius
+// pad, exactly the Vulkan quad lane. The whole lane is presented
+// in a single DrawInstanced(6, count) over the cleared back
+// buffer: upload-heap vertex buffer (grown on demand, rewritten
+// per frame; the per-frame fence wait makes reuse safe), root
+// signature with two 32-bit viewport constants, and a graphics
+// PSO whose HLSL is compiled at runtime by d3dcompiler_47.dll
+// (no shader compiler or C shim at build time). The fragment
+// shader does the same rounded-rect SDF coverage as Vulkan;
+// alpha blending matches (src alpha / inverse src alpha).
+// Geometry is pixels with a top-left origin, so the vertex
+// shader flips Y into D3D clip space.
+
+const D3D12_QUAD_STRIDE_FLOATS = 10
+
+dfn _d12_iid_root_signature() -> Ptr:
+    // ID3D12RootSignature {c54a6b66-72df-4ee8-8be5-a946a1429214}
+    return _d12_guid(3309988710, 1323856607, 1185539467, 345129633)
+
+dfn _d12_iid_pipeline_state() -> Ptr:
+    // ID3D12PipelineState {765a30f3-f624-4c6f-a828-ace948622445}
+    return _d12_guid(1985622259, 1282405924, 3920373928, 1160012360)
+
+dfn _d12_quad_hlsl() -> Str:
+    return """
+cbuffer Viewport : register(b0) { float2 viewport; };
+struct VSIn { float4 rect : RECT; float4 color : COLOR; float2 misc : MISC; };
+struct VSOut { float4 pos : SV_Position; float4 color : COLOR; float2 local : LOCAL; float2 halfSize : HALF; float radius : RADIUS; };
+VSOut VSMain(VSIn input, uint vertexId : SV_VertexID) {
+    float2 c = float2((vertexId == 1 || vertexId == 3 || vertexId == 4) ? 1.0 : 0.0,
+                      (vertexId == 2 || vertexId == 4 || vertexId == 5) ? 1.0 : 0.0);
+    float2 p = input.rect.xy + c * input.rect.zw;
+    VSOut output;
+    output.pos = float4(p.x / viewport.x * 2.0 - 1.0, 1.0 - p.y / viewport.y * 2.0, 0.0, 1.0);
+    output.color = input.color;
+    output.local = (c - 0.5) * input.rect.zw;
+    output.halfSize = input.rect.zw * 0.5;
+    output.radius = input.misc.x;
+    return output;
+}
+float4 PSMain(VSOut input) : SV_Target {
+    float2 q = abs(input.local) - (input.halfSize - float2(input.radius, input.radius));
+    float d = length(max(q, float2(0.0, 0.0))) - input.radius;
+    // Derivative-width AA: the ramp is one screen pixel wide at
+    // any slope (a fixed 1px ramp over-blurs diagonals and
+    // under-covers shallow curves), then a smoothstep curve
+    // strengthens mid coverage so edges read crisp, not washed.
+    float aa = max(fwidth(d), 0.75);
+    float cov = clamp(0.5 - d / aa, 0.0, 1.0);
+    cov = cov * cov * (3.0 - 2.0 * cov);
+    float a = input.color.a * cov;
+    float3 lin = pow(saturate(input.color.rgb), 2.2);
+    return float4(lin * a, a);
+}
+"""
+
+// Compile one HLSL entry point; returns the ID3DBlob or 0 with
+// last_stage/last_hr set. Blob GetBufferPointer slot 3,
+// GetBufferSize slot 4.
+dfn _d12_compile_shader(sc: D3d12Swapchain, entry: Str, target: Str, stage: Str) -> Int:
+    sc.last_stage = stage
+    var lib = @dlopen("d3dcompiler_47.dll")
+    if _d12_bits(lib) == 0:
+        sc.last_error = ERR_NO_DEVICE
+        return 0
+    var compile_fn = _d12_sym(lib, "D3DCompile")
+    if compile_fn == 0:
+        sc.last_error = ERR_NO_DEVICE
+        return 0
+    var src = _d12_quad_hlsl()
+    var src_buf = _d12_cstr(src)
+    var entry_buf = _d12_cstr(entry)
+    var target_buf = _d12_cstr(target)
+    var code_out = _d12_zero(8)
+    var err_out = _d12_zero(8)
+    var hr = 0
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(compile_fn), src_buf, len(src), 0, 0, 0, entry_buf, target_buf, 0, 0, code_out, err_out)
+    hr = _d12_u32(hr)
+    sc.last_hr = hr
+    var err_blob = _d12_r64(err_out, 0)
+    if err_blob != 0:
+        _d12_release(err_blob)
+    if hr != 0:
+        sc.last_error = ERR_SUBMIT_FAILED
+        return 0
+    return _d12_r64(code_out, 0)
+
+dfn _d12_blob_ptr(blob: Int) -> Int:
+    var v = 0
+    [unlock-memory-partial]:
+        v = @call_ptr(@pfrombits(_d12_vt(blob, 3)), blob)
+    return v
+
+dfn _d12_blob_size(blob: Int) -> Int:
+    var v = 0
+    [unlock-memory-partial]:
+        v = @call_ptr(@pfrombits(_d12_vt(blob, 4)), blob)
+    return v
+
+// Lazily create root signature + PSO + per-frame scratch.
+// Device slots: CreateGraphicsPipelineState 10,
+// CreateRootSignature 16, CreateCommittedResource 27 (the
+// device inherits ID3D12Object only; see the queue comment).
+dfn _d12_quad_pipeline(sc: D3d12Swapchain) -> Bool:
+    if sc.quad_pso != 0:
+        return true
+    var vs_blob = _d12_compile_shader(sc, "VSMain", "vs_5_0", "D3DCompileVS")
+    if vs_blob == 0:
+        return false
+    var ps_blob = _d12_compile_shader(sc, "PSMain", "ps_5_0", "D3DCompilePS")
+    if ps_blob == 0:
+        _d12_release(vs_blob)
+        return false
+    // root signature: one 32-bit-constants parameter (viewport)
+    sc.last_stage = "D3D12SerializeRootSignature"
+    var d3d12_lib = @dlopen("d3d12.dll")
+    var serialize_fn = _d12_sym(d3d12_lib, "D3D12SerializeRootSignature")
+    if serialize_fn == 0:
+        sc.last_error = ERR_NO_DEVICE
+        _d12_release(vs_blob)
+        _d12_release(ps_blob)
+        return false
+    // D3D12_ROOT_PARAMETER (32 bytes): ParameterType 1 (32-bit
+    // constants; 0 is DESCRIPTOR_TABLE, which made serialize
+    // read the constants union as a descriptor-table pointer
+    // and emit a truncated blob that access-violated in
+    // CreateRootSignature on real hardware), union at 8
+    // {ShaderRegister, RegisterSpace, Num32BitValues},
+    // ShaderVisibility 24 = 1 (vertex). The pointer-bearing
+    // union forces the 8-byte offset.
+    // One carved block for param+desc+outs: separate @allocs can
+    // be reclaimed/aliased by later allocations before serialize
+    // reads them (the blob then access-violates downstream).
+    var root_block = _d12_zero(96)
+    var root_param = root_block
+    _d12_w32(root_param, 0, 1)
+    _d12_w32(root_param, 8, 0)
+    _d12_w32(root_param, 12, 0)
+    _d12_w32(root_param, 16, 2)
+    _d12_w32(root_param, 24, 1)
+    var root_desc: Ptr
+    [unlock-memory-partial]:
+        root_desc = @pfrombits(_d12_bits(root_block) + 32)
+    _d12_w32(root_desc, 0, 1)
+    _d12_w64(root_desc, 8, _d12_bits(root_param))
+    _d12_w32(root_desc, 32, 1)
+    var sig_out: Ptr
+    var err_out: Ptr
+    [unlock-memory-partial]:
+        sig_out = @pfrombits(_d12_bits(root_block) + 72)
+        err_out = @pfrombits(_d12_bits(root_block) + 80)
+    var hr = 0
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(serialize_fn), root_desc, 1, sig_out, err_out)
+    hr = _d12_u32(hr)
+    sc.last_hr = hr
+    var err_blob = _d12_r64(err_out, 0)
+    if err_blob != 0:
+        _d12_release(err_blob)
+    if hr != 0:
+        sc.last_error = ERR_SUBMIT_FAILED
+        _d12_release(vs_blob)
+        _d12_release(ps_blob)
+        return false
+    var sig_blob = _d12_r64(sig_out, 0)
+    sc.last_stage = "CreateRootSignature[16]"
+    var root_fn = _d12_vt(sc.device, 16)
+    var sig_ptr = _d12_blob_ptr(sig_blob)
+    var sig_size = _d12_blob_size(sig_blob)
+    // allocate iid/out last, immediately before the call, so no
+    // intervening allocation can reclaim/alias them
+    var iid_root = _d12_iid_root_signature()
+    var out = _d12_zero(8)
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(root_fn), sc.device, 0, sig_ptr, sig_size, iid_root, out)
+    hr = _d12_u32(hr)
+    sc.last_hr = hr
+    _d12_release(sig_blob)
+    if hr != 0:
+        sc.last_error = ERR_NO_DEVICE
+        _d12_release(vs_blob)
+        _d12_release(ps_blob)
+        return false
+    sc.quad_root = _d12_r64(out, 0)
+    // input layout: RECT/COLOR float4 + MISC float2, per-instance
+    var elements = _d12_zero(96)
+    var names = ["RECT", "COLOR", "MISC"]
+    var formats = [2, 2, 16]
+    var offsets = [0, 16, 32]
+    var ei = 0
+    while ei < 3:
+        var base = ei * 32
+        _d12_w64(elements, base, _d12_bits(_d12_cstr(names[ei])))
+        _d12_w32(elements, base + 12, formats[ei])
+        _d12_w32(elements, base + 20, offsets[ei])
+        _d12_w32(elements, base + 24, 1)
+        _d12_w32(elements, base + 28, 1)
+        ei = ei + 1
+    // D3D12_GRAPHICS_PIPELINE_STATE_DESC (656 bytes, hand layout):
+    // root 0, VS 8, PS 24, stream-output 88, blend 120,
+    // sample mask 448, rasterizer 452 (44 bytes), depth-stencil
+    // 496 (52 bytes), input layout 552, IB strip 568, topology
+    // type 572, RT count 576, RTV formats 580, DSV format 612,
+    // sample desc 616, node mask 624, cached PSO 632, flags 648.
+    var pso_desc = _d12_zero(656)
+    _d12_w64(pso_desc, 0, sc.quad_root)
+    _d12_w64(pso_desc, 8, _d12_blob_ptr(vs_blob))
+    _d12_w64(pso_desc, 16, _d12_blob_size(vs_blob))
+    _d12_w64(pso_desc, 24, _d12_blob_ptr(ps_blob))
+    _d12_w64(pso_desc, 32, _d12_blob_size(ps_blob))
+    // blend RT0 at 120 + 8: enable, src alpha / inv src alpha
+    _d12_w32(pso_desc, 128, 1)
+    _d12_w32(pso_desc, 136, 2)
+    _d12_w32(pso_desc, 140, 6)
+    _d12_w32(pso_desc, 144, 1)
+    _d12_w32(pso_desc, 148, 2)
+    _d12_w32(pso_desc, 152, 6)
+    _d12_w32(pso_desc, 156, 1)
+    _d12_w32(pso_desc, 164, 15)
+    _d12_w32(pso_desc, 448, 4294967295)
+    // rasterizer: solid, no cull, depth clip on
+    _d12_w32(pso_desc, 452, 3)
+    _d12_w32(pso_desc, 456, 1)
+    _d12_w32(pso_desc, 476, 1)
+    // depth-stencil at 496 (rasterizer is 44 bytes from 452):
+    // disabled, LESS at 504, stencil masks open at 512,
+    // front/back faces at 516/532, KEEP/ALWAYS. Writing the
+    // depth func at 500 put 4 in DepthWriteMask (enum 0/1)
+    // and shifted the whole tail, so CreateGraphicsPipelineState
+    // returned E_INVALIDARG on real hardware.
+    _d12_w32(pso_desc, 504, 4)
+    _d12_w32(pso_desc, 512, 65535)
+    var fi = 0
+    while fi < 2:
+        var fb = 516 + fi * 16
+        _d12_w32(pso_desc, fb, 1)
+        _d12_w32(pso_desc, fb + 4, 1)
+        _d12_w32(pso_desc, fb + 8, 1)
+        _d12_w32(pso_desc, fb + 12, 8)
+        fi = fi + 1
+    // input layout 552 (8-aligned after depth-stencil ends at
+    // 548), IB strip 568, topology 572, RT count 576, RTV
+    // formats 580, DSV 612, sample desc 616.
+    _d12_w64(pso_desc, 552, _d12_bits(elements))
+    _d12_w32(pso_desc, 560, 3)
+    _d12_w32(pso_desc, 572, 3)
+    _d12_w32(pso_desc, 576, 1)
+    _d12_w32(pso_desc, 580, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
+    _d12_w32(pso_desc, 616, 1)
+    sc.last_stage = "CreateGraphicsPipelineState[10]"
+    _d12_w64(out, 0, 0)
+    var pso_fn = _d12_vt(sc.device, 10)
+    var iid_pso = _d12_iid_pipeline_state()
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(pso_fn), sc.device, pso_desc, iid_pso, out)
+    hr = _d12_u32(hr)
+    sc.last_hr = hr
+    _d12_release(vs_blob)
+    _d12_release(ps_blob)
+    if hr != 0:
+        sc.last_error = ERR_NO_DEVICE
+        return false
+    sc.quad_pso = _d12_r64(out, 0)
+    sc.quad_vb_view = _d12_bits(_d12_zero(24))
+    sc.quad_viewport = _d12_bits(_d12_zero(24))
+    sc.quad_scissor = _d12_bits(_d12_zero(16))
+    sc.quad_constants = _d12_bits(_d12_zero(8))
+    sc.last_error = ERR_NONE
+    sc.last_hr = 0
+    sc.last_stage = "quad-ready"
+    return true
+
+// Ensure the upload vertex buffer holds count instances and
+// rewrite it. CreateCommittedResource slot 27; resource Map 8,
+// Unmap 9, GetGPUVirtualAddress 11 (DeviceChild inheritance).
+dfn _d12_quad_upload(sc: D3d12Swapchain, instances: [Float], count: Int) -> Bool:
+    if count == 0:
+        return true
+    if sc.quad_vb == 0 or sc.quad_capacity < count:
+        var capacity = count
+        if capacity < 1024:
+            capacity = 1024
+        sc.last_stage = "CreateCommittedResource[27]"
+        var heap_props = _d12_zero(20)
+        _d12_w32(heap_props, 0, D3D12_HEAP_TYPE_UPLOAD)
+        var desc = _d12_zero(56)
+        _d12_w32(desc, 0, 1)
+        _d12_w64(desc, 16, capacity * D3D12_QUAD_STRIDE_FLOATS * 4)
+        _d12_w32(desc, 24, 1)
+        _d12_w32(desc, 28, 65537)
+        _d12_w32(desc, 36, 1)
+        _d12_w32(desc, 44, 1)
+        var out = _d12_zero(8)
+        var hr = 0
+        var create_fn = _d12_vt(sc.device, 27)
+        var iid_resource = _d12_iid_resource()
+        [unlock-memory-partial]:
+            hr = @call_ptr(@pfrombits(create_fn), sc.device, heap_props, 0, desc, 2755, 0, iid_resource, out)
+        hr = _d12_u32(hr)
+        sc.last_hr = hr
+        if hr != 0:
+            sc.last_error = ERR_OUT_OF_MEMORY
+            return false
+        if sc.quad_vb != 0:
+            _d12_release(sc.quad_vb)
+        sc.quad_vb = _d12_r64(out, 0)
+        sc.quad_capacity = capacity
+    sc.last_stage = "ResourceMap[8]"
+    var mapped_out = _d12_zero(8)
+    var hr2 = 0
+    [unlock-memory-partial]:
+        hr2 = @call_ptr(@pfrombits(_d12_vt(sc.quad_vb, 8)), sc.quad_vb, 0, 0, mapped_out)
+    hr2 = _d12_u32(hr2)
+    sc.last_hr = hr2
+    if hr2 != 0:
+        sc.last_error = ERR_OUT_OF_MEMORY
+        return false
+    var base = _d12_r64(mapped_out, 0)
+    var i = 0
+    while i < count * D3D12_QUAD_STRIDE_FLOATS:
+        [unlock-memory-partial]:
+            @store_f32(@pfrombits(base + 4 * i), instances[i])
+        i = i + 1
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(_d12_vt(sc.quad_vb, 9)), sc.quad_vb, 0, 0)
+    var gpu_va = 0
+    [unlock-memory-partial]:
+        gpu_va = @call_ptr(@pfrombits(_d12_vt(sc.quad_vb, 11)), sc.quad_vb)
+    var view: Ptr
+    [unlock-memory-partial]:
+        view = @pfrombits(sc.quad_vb_view)
+    _d12_w64(view, 0, gpu_va)
+    _d12_w32(view, 8, count * D3D12_QUAD_STRIDE_FLOATS * 4)
+    _d12_w32(view, 12, D3D12_QUAD_STRIDE_FLOATS * 4)
+    return true
+
+// Present one quad-lane frame over the cleared back buffer.
+// Same fence discipline as d3d12_present_clear.
+dfn d3d12_present_quads(sc: D3d12Swapchain, bg_r: Float, bg_g: Float, bg_b: Float, instances: [Float], count: Int) -> Bool:
+    if sc.device == 0 or sc.swapchain == 0 or sc.list == 0 or sc.scratch_color == 0:
+        sc.last_error = ERR_NO_DEVICE
+        return false
+    if count < 0 or count > 1000000 or len(instances) < count * D3D12_QUAD_STRIDE_FLOATS:
+        sc.last_stage = "quad-lane-validate"
+        sc.last_error = ERR_INVALID_DESC
+        return false
+    var color: Ptr
+    [unlock-memory-partial]:
+        color = @pfrombits(sc.scratch_color)
+    [unlock-memory-partial]:
+        @store_f32(color, pow(bg_r, 2.2))
+        @store_f32(@pfrombits(sc.scratch_color + 4), pow(bg_g, 2.2))
+        @store_f32(@pfrombits(sc.scratch_color + 8), pow(bg_b, 2.2))
+        @store_f32(@pfrombits(sc.scratch_color + 12), 1.0)
+    if _d12_quad_pipeline(sc) == false:
+        return false
+    if _d12_quad_upload(sc, instances, count) == false:
+        return false
+    if _d12_frame_begin(sc) == false:
+        return false
+    if count > 0:
+        var viewport: Ptr
+        [unlock-memory-partial]:
+            viewport = @pfrombits(sc.quad_viewport)
+            @store_f32(viewport, 0.0)
+            @store_f32(@pfrombits(sc.quad_viewport + 4), 0.0)
+            @store_f32(@pfrombits(sc.quad_viewport + 8), float(sc.width))
+            @store_f32(@pfrombits(sc.quad_viewport + 12), float(sc.height))
+            @store_f32(@pfrombits(sc.quad_viewport + 16), 0.0)
+            @store_f32(@pfrombits(sc.quad_viewport + 20), 1.0)
+        var scissor: Ptr
+        [unlock-memory-partial]:
+            scissor = @pfrombits(sc.quad_scissor)
+        _d12_w32(scissor, 0, 0)
+        _d12_w32(scissor, 4, 0)
+        _d12_w32(scissor, 8, sc.width)
+        _d12_w32(scissor, 12, sc.height)
+        var constants: Ptr
+        [unlock-memory-partial]:
+            constants = @pfrombits(sc.quad_constants)
+            @store_f32(constants, float(sc.width))
+            @store_f32(@pfrombits(sc.quad_constants + 4), float(sc.height))
+        // list slots: DrawInstanced 12, IASetPrimitiveTopology 20,
+        // RSSetViewports 21, RSSetScissorRects 22,
+        // SetPipelineState 25, SetGraphicsRootSignature 30,
+        // SetGraphicsRoot32BitConstants 36, IASetVertexBuffers 44
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 25)), sc.list, sc.quad_pso)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 30)), sc.list, sc.quad_root)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 36)), sc.list, 0, 2, constants, 0)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 21)), sc.list, 1, viewport)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 22)), sc.list, 1, scissor)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 20)), sc.list, 4)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 44)), sc.list, 0, 1, @pfrombits(sc.quad_vb_view))
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 12)), sc.list, 6, count, 0, 0)
+    return _d12_frame_end(sc)
+
+// ---- glyph atlas lane (real text over the quad lane) ----
+//
+// One glyph instance = 12 floats: rect(x,y,w,h) uv(u0,v0,u1,v1)
+// color(r,g,b,a), exactly the Vulkan glyph lane. The atlas alpha
+// (one byte per texel, the velo-ui GlyphAtlas shape) uploads to
+// an RGBA texture (white RGB, coverage in alpha) whenever
+// atlas_version changes. The same sampled pipeline also draws an
+// RGBA image lane (the official logo in the showcase): glyph and
+// image SRVs sit side by side in one shader-visible heap and the
+// descriptor table is rebound between the two instanced draws.
+
+const D3D12_GLYPH_STRIDE_FLOATS = 12
+const DXGI_FORMAT_R8_UNORM = 61
+
+dfn _d12_glyph_hlsl() -> Str:
+    return """
+cbuffer Viewport : register(b0) { float2 viewport; };
+Texture2D atlas : register(t0);
+SamplerState atlasSampler : register(s0);
+struct VSIn { float4 rect : RECT; float4 uv : UV; float4 color : COLOR; };
+struct VSOut { float4 pos : SV_Position; float2 uv : UV; float4 color : COLOR; };
+VSOut VSMain(VSIn input, uint vertexId : SV_VertexID) {
+    float2 c = float2((vertexId == 1 || vertexId == 3 || vertexId == 4) ? 1.0 : 0.0,
+                      (vertexId == 2 || vertexId == 4 || vertexId == 5) ? 1.0 : 0.0);
+    float2 p = input.rect.xy + c * input.rect.zw;
+    VSOut output;
+    output.pos = float4(p.x / viewport.x * 2.0 - 1.0, 1.0 - p.y / viewport.y * 2.0, 0.0, 1.0);
+    output.uv = input.uv.xy + c * (input.uv.zw - input.uv.xy);
+    output.color = input.color;
+    return output;
+}
+float4 PSMain(VSOut input) : SV_Target {
+    float4 tex = atlas.Sample(atlasSampler, input.uv);
+    float a = input.color.a * tex.a;
+    float3 lin = pow(saturate(input.color.rgb), 2.2) * tex.rgb;
+    return float4(lin * a, a);
+}
+"""
+
+dfn _d12_compile_shader_src(sc: D3d12Swapchain, src: Str, entry: Str, target: Str, stage: Str) -> Int:
+    sc.last_stage = stage
+    var lib = @dlopen("d3dcompiler_47.dll")
+    if _d12_bits(lib) == 0:
+        sc.last_error = ERR_NO_DEVICE
+        return 0
+    var compile_fn = _d12_sym(lib, "D3DCompile")
+    if compile_fn == 0:
+        sc.last_error = ERR_NO_DEVICE
+        return 0
+    var src_buf = _d12_cstr(src)
+    var entry_buf = _d12_cstr(entry)
+    var target_buf = _d12_cstr(target)
+    var code_out = _d12_zero(8)
+    var err_out = _d12_zero(8)
+    var hr = 0
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(compile_fn), src_buf, len(src), 0, 0, 0, entry_buf, target_buf, 0, 0, code_out, err_out)
+    hr = _d12_u32(hr)
+    sc.last_hr = hr
+    var err_blob = _d12_r64(err_out, 0)
+    if err_blob != 0:
+        _d12_release(err_blob)
+    if hr != 0:
+        sc.last_error = ERR_SUBMIT_FAILED
+        return 0
+    return _d12_r64(code_out, 0)
+
+// Root signature: param 0 viewport constants (vertex), param 1
+// descriptor table with one SRV range (pixel), one static
+// linear-clamp sampler at s0.
+dfn _d12_glyph_pipeline(sc: D3d12Swapchain) -> Bool:
+    if sc.glyph_pso != 0:
+        return true
+    var vs_blob = _d12_compile_shader_src(sc, _d12_glyph_hlsl(), "VSMain", "vs_5_0", "D3DCompileGlyphVS")
+    if vs_blob == 0:
+        return false
+    var ps_blob = _d12_compile_shader_src(sc, _d12_glyph_hlsl(), "PSMain", "ps_5_0", "D3DCompileGlyphPS")
+    if ps_blob == 0:
+        _d12_release(vs_blob)
+        return false
+    sc.last_stage = "D3D12SerializeGlyphRootSignature"
+    var d3d12_lib = @dlopen("d3d12.dll")
+    var serialize_fn = _d12_sym(d3d12_lib, "D3D12SerializeRootSignature")
+    if serialize_fn == 0:
+        sc.last_error = ERR_NO_DEVICE
+        _d12_release(vs_blob)
+        _d12_release(ps_blob)
+        return false
+    // one carved block: params 64, range 20, sampler 56, desc 40, outs 16
+    var block = _d12_zero(256)
+    var bb = _d12_bits(block)
+    var params: Ptr
+    var range: Ptr
+    var sampler: Ptr
+    var root_desc: Ptr
+    var sig_out: Ptr
+    var err_out: Ptr
+    [unlock-memory-partial]:
+        params = @pfrombits(bb)
+        range = @pfrombits(bb + 64)
+        sampler = @pfrombits(bb + 88)
+        root_desc = @pfrombits(bb + 144)
+        sig_out = @pfrombits(bb + 184)
+        err_out = @pfrombits(bb + 192)
+    _d12_w32(params, 0, 1)
+    _d12_w32(params, 16, 2)
+    _d12_w32(params, 24, 1)
+    _d12_w32(params, 32, 0)
+    _d12_w32(params, 40, 1)
+    _d12_w64(params, 48, bb + 64)
+    _d12_w32(params, 56, 5)
+    // D3D12_SHADER_VISIBILITY_PIXEL is 5 (ALL/VERTEX/HULL/DOMAIN/
+    // GEOMETRY/PIXEL); 2 = hull left the PS SRV unbound and
+    // CreateGraphicsPipelineState returned E_INVALIDARG.
+    _d12_w32(range, 0, 0)
+    _d12_w32(range, 4, 1)
+    _d12_w32(range, 16, 4294967295)
+    _d12_w32(sampler, 0, 21)
+    _d12_w32(sampler, 4, 3)
+    _d12_w32(sampler, 8, 3)
+    _d12_w32(sampler, 12, 3)
+    _d12_w32(sampler, 20, 1)
+    _d12_w32(sampler, 24, 1)
+    [unlock-memory-partial]:
+        @store_f32(@pfrombits(bb + 88 + 36), 3.4028235e38)
+    _d12_w32(sampler, 48, 5)
+    _d12_w32(root_desc, 0, 2)
+    _d12_w64(root_desc, 8, bb)
+    _d12_w32(root_desc, 16, 1)
+    _d12_w64(root_desc, 24, bb + 88)
+    _d12_w32(root_desc, 32, 1)
+    var hr = 0
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(serialize_fn), root_desc, 1, sig_out, err_out)
+    hr = _d12_u32(hr)
+    sc.last_hr = hr
+    var err_blob = _d12_r64(err_out, 0)
+    if err_blob != 0:
+        _d12_release(err_blob)
+    if hr != 0:
+        sc.last_error = ERR_SUBMIT_FAILED
+        _d12_release(vs_blob)
+        _d12_release(ps_blob)
+        return false
+    var sig_blob = _d12_r64(sig_out, 0)
+    sc.last_stage = "CreateGlyphRootSignature[16]"
+    var root_fn = _d12_vt(sc.device, 16)
+    var sig_ptr = _d12_blob_ptr(sig_blob)
+    var sig_size = _d12_blob_size(sig_blob)
+    var iid_root = _d12_iid_root_signature()
+    var out = _d12_zero(8)
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(root_fn), sc.device, 0, sig_ptr, sig_size, iid_root, out)
+    hr = _d12_u32(hr)
+    sc.last_hr = hr
+    _d12_release(sig_blob)
+    if hr != 0:
+        sc.last_error = ERR_NO_DEVICE
+        _d12_release(vs_blob)
+        _d12_release(ps_blob)
+        return false
+    sc.glyph_root = _d12_r64(out, 0)
+    // SRV heap: CBV_SRV_UAV (0), two descriptors (glyph atlas +
+    // image), shader-visible (1)
+    sc.last_stage = "CreateGlyphSrvHeap[14]"
+    var hdesc = _d12_zero(20)
+    _d12_w32(hdesc, 0, 0)
+    _d12_w32(hdesc, 4, 2)
+    _d12_w32(hdesc, 8, 1)
+    _d12_w64(out, 0, 0)
+    var heap_fn = _d12_vt(sc.device, 14)
+    var iid_heap = _d12_iid_heap()
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(heap_fn), sc.device, hdesc, iid_heap, out)
+    hr = _d12_u32(hr)
+    sc.last_hr = hr
+    if hr != 0:
+        sc.last_error = ERR_NO_DEVICE
+        _d12_release(vs_blob)
+        _d12_release(ps_blob)
+        return false
+    sc.glyph_heap = _d12_r64(out, 0)
+    // GetGPUDescriptorHandleForHeapStart slot 10, hidden out-pointer
+    var handle_out = _d12_zero(8)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(_d12_vt(sc.glyph_heap, 10)), sc.glyph_heap, handle_out)
+    sc.glyph_srv_gpu = _d12_r64(handle_out, 0)
+    // GetDescriptorHandleIncrementSize slot 15: image SRV is the
+    // second descriptor in the same heap.
+    var srv_size = 0
+    [unlock-memory-partial]:
+        srv_size = @call_ptr(@pfrombits(_d12_vt(sc.device, 15)), sc.device, 0)
+    sc.srv_size = _d12_u32(srv_size)
+    sc.image_srv_gpu = sc.glyph_srv_gpu + sc.srv_size
+    // input layout RECT/UV/COLOR float4 per-instance, stride 48
+    var elements = _d12_zero(96)
+    var names = ["RECT", "UV", "COLOR"]
+    var offsets = [0, 16, 32]
+    var ei = 0
+    while ei < 3:
+        var base = ei * 32
+        _d12_w64(elements, base, _d12_bits(_d12_cstr(names[ei])))
+        _d12_w32(elements, base + 12, 2)
+        _d12_w32(elements, base + 20, offsets[ei])
+        _d12_w32(elements, base + 24, 1)
+        _d12_w32(elements, base + 28, 1)
+        ei = ei + 1
+    var pso_desc = _d12_zero(656)
+    _d12_w64(pso_desc, 0, sc.glyph_root)
+    _d12_w64(pso_desc, 8, _d12_blob_ptr(vs_blob))
+    _d12_w64(pso_desc, 16, _d12_blob_size(vs_blob))
+    _d12_w64(pso_desc, 24, _d12_blob_ptr(ps_blob))
+    _d12_w64(pso_desc, 32, _d12_blob_size(ps_blob))
+    _d12_w32(pso_desc, 128, 1)
+    _d12_w32(pso_desc, 136, 2)
+    _d12_w32(pso_desc, 140, 6)
+    _d12_w32(pso_desc, 144, 1)
+    _d12_w32(pso_desc, 148, 2)
+    _d12_w32(pso_desc, 152, 6)
+    _d12_w32(pso_desc, 156, 1)
+    _d12_w32(pso_desc, 164, 15)
+    _d12_w32(pso_desc, 448, 4294967295)
+    _d12_w32(pso_desc, 452, 3)
+    _d12_w32(pso_desc, 456, 1)
+    _d12_w32(pso_desc, 476, 1)
+    _d12_w32(pso_desc, 504, 4)
+    _d12_w32(pso_desc, 512, 65535)
+    var fi = 0
+    while fi < 2:
+        var fb = 516 + fi * 16
+        _d12_w32(pso_desc, fb, 1)
+        _d12_w32(pso_desc, fb + 4, 1)
+        _d12_w32(pso_desc, fb + 8, 1)
+        _d12_w32(pso_desc, fb + 12, 8)
+        fi = fi + 1
+    _d12_w64(pso_desc, 552, _d12_bits(elements))
+    _d12_w32(pso_desc, 560, 3)
+    _d12_w32(pso_desc, 572, 3)
+    _d12_w32(pso_desc, 576, 1)
+    _d12_w32(pso_desc, 580, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
+    _d12_w32(pso_desc, 616, 1)
+    sc.last_stage = "CreateGlyphPipelineState[10]"
+    _d12_w64(out, 0, 0)
+    var pso_fn = _d12_vt(sc.device, 10)
+    var iid_pso = _d12_iid_pipeline_state()
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(pso_fn), sc.device, pso_desc, iid_pso, out)
+    hr = _d12_u32(hr)
+    sc.last_hr = hr
+    _d12_release(vs_blob)
+    _d12_release(ps_blob)
+    if hr != 0:
+        sc.last_error = ERR_NO_DEVICE
+        return false
+    sc.glyph_pso = _d12_r64(out, 0)
+    sc.glyph_vb_view = _d12_bits(_d12_zero(24))
+    sc.image_vb_view = _d12_bits(_d12_zero(24))
+    sc.last_error = ERR_NONE
+    sc.last_hr = 0
+    sc.last_stage = "glyph-ready"
+    return true
+
+// Upload the atlas alpha to an RGBA texture when the version (or
+// size) changed: committed resource in COPY_DEST, staging upload
+// buffer with 256-byte row pitch, CopyTextureRegion, barrier to
+// PIXEL_SHADER_RESOURCE, SRV written into the shader-visible heap.
+dfn _d12_glyph_atlas_upload(sc: D3d12Swapchain, alpha: [Int], aw: Int, ah: Int, version: Int) -> Bool:
+    if sc.glyph_atlas != 0 and sc.glyph_atlas_version == version and sc.glyph_atlas_w == aw and sc.glyph_atlas_h == ah:
+        return true
+    if sc.fence_value > 0:
+        if _d12_wait_fence(sc, sc.fence_value) == false:
+            return false
+    var out = _d12_zero(8)
+    var hr = 0
+    if sc.glyph_atlas == 0 or sc.glyph_atlas_w != aw or sc.glyph_atlas_h != ah:
+        sc.last_stage = "CreateGlyphAtlas[27]"
+        var heap_props = _d12_zero(20)
+        _d12_w32(heap_props, 0, D3D12_HEAP_TYPE_DEFAULT)
+        var desc = _d12_zero(56)
+        _d12_w32(desc, 0, D3D12_DIMENSION_TEXTURE2D)
+        _d12_w64(desc, 16, aw)
+        _d12_w32(desc, 24, ah)
+        _d12_w32(desc, 28, 65537)
+        _d12_w32(desc, 32, DXGI_FORMAT_R8G8B8A8_UNORM)
+        _d12_w32(desc, 36, 1)
+        var create_fn = _d12_vt(sc.device, 27)
+        var iid_resource = _d12_iid_resource()
+        [unlock-memory-partial]:
+            hr = @call_ptr(@pfrombits(create_fn), sc.device, heap_props, 0, desc, 1024, 0, iid_resource, out)
+        hr = _d12_u32(hr)
+        sc.last_hr = hr
+        if hr != 0:
+            sc.last_error = ERR_OUT_OF_MEMORY
+            return false
+        if sc.glyph_atlas != 0:
+            _d12_release(sc.glyph_atlas)
+        sc.glyph_atlas = _d12_r64(out, 0)
+        sc.glyph_atlas_w = aw
+        sc.glyph_atlas_h = ah
+        sc.glyph_atlas_version = 0 - 1
+    else:
+        // same texture, new contents: barrier back to COPY_DEST is
+        // recorded below via state tracking on version only, so a
+        // re-upload goes through a fresh texture instead
+        return _d12_glyph_atlas_recreate(sc, alpha, aw, ah, version)
+    return _d12_glyph_atlas_copy(sc, alpha, aw, ah, version)
+
+dfn _d12_glyph_atlas_recreate(sc: D3d12Swapchain, alpha: [Int], aw: Int, ah: Int, version: Int) -> Bool:
+    sc.glyph_atlas_w = 0
+    return _d12_glyph_atlas_upload(sc, alpha, aw, ah, version)
+
+dfn _d12_glyph_atlas_copy(sc: D3d12Swapchain, alpha: [Int], aw: Int, ah: Int, version: Int) -> Bool:
+    var row_pitch = (aw * 4 + 255) / 256 * 256
+    var staging_size = row_pitch * ah
+    sc.last_stage = "CreateGlyphStaging[27]"
+    var heap_props = _d12_zero(20)
+    _d12_w32(heap_props, 0, D3D12_HEAP_TYPE_UPLOAD)
+    var desc = _d12_zero(56)
+    _d12_w32(desc, 0, 1)
+    _d12_w64(desc, 16, staging_size)
+    _d12_w32(desc, 24, 1)
+    _d12_w32(desc, 28, 65537)
+    _d12_w32(desc, 36, 1)
+    _d12_w32(desc, 44, 1)
+    var out = _d12_zero(8)
+    var hr = 0
+    var create_fn = _d12_vt(sc.device, 27)
+    var iid_resource = _d12_iid_resource()
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(create_fn), sc.device, heap_props, 0, desc, 2755, 0, iid_resource, out)
+    hr = _d12_u32(hr)
+    sc.last_hr = hr
+    if hr != 0:
+        sc.last_error = ERR_OUT_OF_MEMORY
+        return false
+    var staging = _d12_r64(out, 0)
+    var mapped_out = _d12_zero(8)
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_d12_vt(staging, 8)), staging, 0, 0, mapped_out)
+    hr = _d12_u32(hr)
+    if hr != 0:
+        sc.last_error = ERR_OUT_OF_MEMORY
+        _d12_release(staging)
+        return false
+    var base = _d12_r64(mapped_out, 0)
+    var y = 0
+    while y < ah:
+        var x = 0
+        while x < aw:
+            [unlock-memory-partial]:
+                @store_u8(@pfrombits(base + y * row_pitch + x * 4), 255)
+                @store_u8(@pfrombits(base + y * row_pitch + x * 4 + 1), 255)
+                @store_u8(@pfrombits(base + y * row_pitch + x * 4 + 2), 255)
+                @store_u8(@pfrombits(base + y * row_pitch + x * 4 + 3), alpha[y * aw + x] & 255)
+            x = x + 1
+        y = y + 1
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(_d12_vt(staging, 9)), staging, 0, 0)
+    // record copy + barrier on the frame list, submit, wait
+    sc.last_stage = "GlyphAtlasCopy"
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_d12_vt(sc.allocator, 8)), sc.allocator)
+    hr = _d12_u32(hr)
+    if hr == 0:
+        [unlock-memory-partial]:
+            hr = @call_ptr(@pfrombits(_d12_vt(sc.list, 10)), sc.list, sc.allocator, 0)
+        hr = _d12_u32(hr)
+    if hr != 0:
+        sc.last_hr = hr
+        sc.last_error = ERR_NO_DEVICE
+        _d12_release(staging)
+        return false
+    var loc_block = _d12_zero(96)
+    var lb = _d12_bits(loc_block)
+    var dst_loc: Ptr
+    var src_loc: Ptr
+    [unlock-memory-partial]:
+        dst_loc = @pfrombits(lb)
+        src_loc = @pfrombits(lb + 48)
+    _d12_w64(dst_loc, 0, sc.glyph_atlas)
+    _d12_w32(dst_loc, 8, 0)
+    _d12_w32(dst_loc, 16, 0)
+    _d12_w64(src_loc, 0, staging)
+    _d12_w32(src_loc, 8, 1)
+    _d12_w64(src_loc, 16, 0)
+    _d12_w32(src_loc, 24, DXGI_FORMAT_R8G8B8A8_UNORM)
+    _d12_w32(src_loc, 28, aw)
+    _d12_w32(src_loc, 32, ah)
+    _d12_w32(src_loc, 36, 1)
+    _d12_w32(src_loc, 40, row_pitch)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(_d12_vt(sc.list, 16)), sc.list, dst_loc, 0, 0, 0, src_loc, 0)
+    var barrier: Ptr
+    [unlock-memory-partial]:
+        barrier = @pfrombits(sc.scratch_barrier)
+    _d12_w32(barrier, 0, 0)
+    _d12_w32(barrier, 4, 0)
+    _d12_w64(barrier, 8, sc.glyph_atlas)
+    _d12_w32(barrier, 16, 4294967295)
+    _d12_w32(barrier, 20, 1024)
+    _d12_w32(barrier, 24, 128)
+    _d12_w32(barrier, 28, 0)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(_d12_vt(sc.list, 26)), sc.list, 1, barrier)
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_d12_vt(sc.list, 9)), sc.list)
+    hr = _d12_u32(hr)
+    if hr != 0:
+        sc.last_hr = hr
+        sc.last_error = ERR_NO_DEVICE
+        _d12_release(staging)
+        return false
+    var slot: Ptr
+    [unlock-memory-partial]:
+        slot = @pfrombits(sc.scratch_slot)
+    _d12_w64(slot, 0, sc.list)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(_d12_vt(sc.queue, 10)), sc.queue, 1, slot)
+    sc.fence_value = sc.fence_value + 1
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_d12_vt(sc.queue, 14)), sc.queue, sc.fence, sc.fence_value)
+    hr = _d12_u32(hr)
+    if hr != 0 or _d12_wait_fence(sc, sc.fence_value) == false:
+        sc.last_hr = hr
+        _d12_release(staging)
+        return false
+    _d12_release(staging)
+    // SRV into the shader-visible heap (CreateShaderResourceView 18)
+    sc.last_stage = "CreateGlyphSrv[18]"
+    var srv_desc = _d12_zero(40)
+    _d12_w32(srv_desc, 0, DXGI_FORMAT_R8G8B8A8_UNORM)
+    _d12_w32(srv_desc, 4, 4)
+    _d12_w32(srv_desc, 8, 5768)
+    _d12_w32(srv_desc, 20, 1)
+    var cpu_out = _d12_zero(8)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(_d12_vt(sc.glyph_heap, 9)), sc.glyph_heap, cpu_out)
+    var cpu_handle = _d12_r64(cpu_out, 0)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(_d12_vt(sc.device, 18)), sc.device, sc.glyph_atlas, srv_desc, cpu_handle)
+    sc.glyph_atlas_version = version
+    sc.last_error = ERR_NONE
+    sc.last_hr = 0
+    sc.last_stage = "glyph-atlas-ready"
+    return true
+
+dfn _d12_glyph_upload(sc: D3d12Swapchain, instances: [Float], count: Int) -> Bool:
+    if count == 0:
+        return true
+    if sc.glyph_vb == 0 or sc.glyph_capacity < count:
+        var capacity = count
+        if capacity < 1024:
+            capacity = 1024
+        sc.last_stage = "CreateGlyphVertexBuffer[27]"
+        var heap_props = _d12_zero(20)
+        _d12_w32(heap_props, 0, D3D12_HEAP_TYPE_UPLOAD)
+        var desc = _d12_zero(56)
+        _d12_w32(desc, 0, 1)
+        _d12_w64(desc, 16, capacity * D3D12_GLYPH_STRIDE_FLOATS * 4)
+        _d12_w32(desc, 24, 1)
+        _d12_w32(desc, 28, 65537)
+        _d12_w32(desc, 36, 1)
+        _d12_w32(desc, 44, 1)
+        var out = _d12_zero(8)
+        var hr = 0
+        var create_fn = _d12_vt(sc.device, 27)
+        var iid_resource = _d12_iid_resource()
+        [unlock-memory-partial]:
+            hr = @call_ptr(@pfrombits(create_fn), sc.device, heap_props, 0, desc, 2755, 0, iid_resource, out)
+        hr = _d12_u32(hr)
+        sc.last_hr = hr
+        if hr != 0:
+            sc.last_error = ERR_OUT_OF_MEMORY
+            return false
+        if sc.glyph_vb != 0:
+            _d12_release(sc.glyph_vb)
+        sc.glyph_vb = _d12_r64(out, 0)
+        sc.glyph_capacity = capacity
+    var mapped_out = _d12_zero(8)
+    var hr2 = 0
+    [unlock-memory-partial]:
+        hr2 = @call_ptr(@pfrombits(_d12_vt(sc.glyph_vb, 8)), sc.glyph_vb, 0, 0, mapped_out)
+    hr2 = _d12_u32(hr2)
+    sc.last_hr = hr2
+    if hr2 != 0:
+        sc.last_error = ERR_OUT_OF_MEMORY
+        return false
+    var base = _d12_r64(mapped_out, 0)
+    var i = 0
+    while i < count * D3D12_GLYPH_STRIDE_FLOATS:
+        [unlock-memory-partial]:
+            @store_f32(@pfrombits(base + 4 * i), instances[i])
+        i = i + 1
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(_d12_vt(sc.glyph_vb, 9)), sc.glyph_vb, 0, 0)
+    var gpu_va = 0
+    [unlock-memory-partial]:
+        gpu_va = @call_ptr(@pfrombits(_d12_vt(sc.glyph_vb, 11)), sc.glyph_vb)
+    var view: Ptr
+    [unlock-memory-partial]:
+        view = @pfrombits(sc.glyph_vb_view)
+    _d12_w64(view, 0, gpu_va)
+    _d12_w32(view, 8, count * D3D12_GLYPH_STRIDE_FLOATS * 4)
+    _d12_w32(view, 12, D3D12_GLYPH_STRIDE_FLOATS * 4)
+    return true
+
+// Upload RGBA8 sRGB image pixels (one byte per channel, row-major)
+// to a texture when the version (or size) changed, in the second
+// SRV slot of the glyph heap. Same staging/copy/barrier shape as
+// the glyph atlas upload above.
+dfn _d12_image_upload(sc: D3d12Swapchain, pixels: [Int], aw: Int, ah: Int, version: Int) -> Bool:
+    if sc.image_texture != 0 and sc.image_version == version and sc.image_w == aw and sc.image_h == ah:
+        return true
+    if sc.fence_value > 0:
+        if _d12_wait_fence(sc, sc.fence_value) == false:
+            return false
+    var out = _d12_zero(8)
+    var hr = 0
+    if sc.image_texture == 0 or sc.image_w != aw or sc.image_h != ah:
+        sc.last_stage = "CreateImageTexture[27]"
+        var heap_props = _d12_zero(20)
+        _d12_w32(heap_props, 0, D3D12_HEAP_TYPE_DEFAULT)
+        var desc = _d12_zero(56)
+        _d12_w32(desc, 0, D3D12_DIMENSION_TEXTURE2D)
+        _d12_w64(desc, 16, aw)
+        _d12_w32(desc, 24, ah)
+        _d12_w32(desc, 28, 65537)
+        _d12_w32(desc, 32, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
+        _d12_w32(desc, 36, 1)
+        var create_fn = _d12_vt(sc.device, 27)
+        var iid_resource = _d12_iid_resource()
+        [unlock-memory-partial]:
+            hr = @call_ptr(@pfrombits(create_fn), sc.device, heap_props, 0, desc, 1024, 0, iid_resource, out)
+        hr = _d12_u32(hr)
+        sc.last_hr = hr
+        if hr != 0:
+            sc.last_error = ERR_OUT_OF_MEMORY
+            return false
+        if sc.image_texture != 0:
+            _d12_release(sc.image_texture)
+        sc.image_texture = _d12_r64(out, 0)
+        sc.image_w = aw
+        sc.image_h = ah
+        sc.image_version = 0 - 1
+    else:
+        // same texture, new contents: barrier back to COPY_DEST is
+        // recorded below via state tracking on version only, so a
+        // re-upload goes through a fresh texture instead
+        return _d12_image_recreate(sc, pixels, aw, ah, version)
+    return _d12_image_copy(sc, pixels, aw, ah, version)
+
+dfn _d12_image_recreate(sc: D3d12Swapchain, pixels: [Int], aw: Int, ah: Int, version: Int) -> Bool:
+    sc.image_w = 0
+    return _d12_image_upload(sc, pixels, aw, ah, version)
+
+dfn _d12_image_copy(sc: D3d12Swapchain, pixels: [Int], aw: Int, ah: Int, version: Int) -> Bool:
+    var row_pitch = (aw * 4 + 255) / 256 * 256
+    var staging_size = row_pitch * ah
+    sc.last_stage = "CreateImageStaging[27]"
+    var heap_props = _d12_zero(20)
+    _d12_w32(heap_props, 0, D3D12_HEAP_TYPE_UPLOAD)
+    var desc = _d12_zero(56)
+    _d12_w32(desc, 0, 1)
+    _d12_w64(desc, 16, staging_size)
+    _d12_w32(desc, 24, 1)
+    _d12_w32(desc, 28, 65537)
+    _d12_w32(desc, 36, 1)
+    _d12_w32(desc, 44, 1)
+    var out = _d12_zero(8)
+    var hr = 0
+    var create_fn = _d12_vt(sc.device, 27)
+    var iid_resource = _d12_iid_resource()
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(create_fn), sc.device, heap_props, 0, desc, 2755, 0, iid_resource, out)
+    hr = _d12_u32(hr)
+    sc.last_hr = hr
+    if hr != 0:
+        sc.last_error = ERR_OUT_OF_MEMORY
+        return false
+    var staging = _d12_r64(out, 0)
+    var mapped_out = _d12_zero(8)
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_d12_vt(staging, 8)), staging, 0, 0, mapped_out)
+    hr = _d12_u32(hr)
+    if hr != 0:
+        sc.last_error = ERR_OUT_OF_MEMORY
+        _d12_release(staging)
+        return false
+    var base = _d12_r64(mapped_out, 0)
+    var y = 0
+    while y < ah:
+        var x = 0
+        while x < aw:
+            [unlock-memory-partial]:
+                @store_u8(@pfrombits(base + y * row_pitch + x * 4), pixels[(y * aw + x) * 4] & 255)
+                @store_u8(@pfrombits(base + y * row_pitch + x * 4 + 1), pixels[(y * aw + x) * 4 + 1] & 255)
+                @store_u8(@pfrombits(base + y * row_pitch + x * 4 + 2), pixels[(y * aw + x) * 4 + 2] & 255)
+                @store_u8(@pfrombits(base + y * row_pitch + x * 4 + 3), pixels[(y * aw + x) * 4 + 3] & 255)
+            x = x + 1
+        y = y + 1
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(_d12_vt(staging, 9)), staging, 0, 0)
+    // record copy + barrier on the frame list, submit, wait
+    sc.last_stage = "ImageCopy"
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_d12_vt(sc.allocator, 8)), sc.allocator)
+    hr = _d12_u32(hr)
+    if hr == 0:
+        [unlock-memory-partial]:
+            hr = @call_ptr(@pfrombits(_d12_vt(sc.list, 10)), sc.list, sc.allocator, 0)
+        hr = _d12_u32(hr)
+    if hr != 0:
+        sc.last_hr = hr
+        sc.last_error = ERR_NO_DEVICE
+        _d12_release(staging)
+        return false
+    var loc_block = _d12_zero(96)
+    var lb = _d12_bits(loc_block)
+    var dst_loc: Ptr
+    var src_loc: Ptr
+    [unlock-memory-partial]:
+        dst_loc = @pfrombits(lb)
+        src_loc = @pfrombits(lb + 48)
+    _d12_w64(dst_loc, 0, sc.image_texture)
+    _d12_w32(dst_loc, 8, 0)
+    _d12_w32(dst_loc, 16, 0)
+    _d12_w64(src_loc, 0, staging)
+    _d12_w32(src_loc, 8, 1)
+    _d12_w64(src_loc, 16, 0)
+    _d12_w32(src_loc, 24, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
+    _d12_w32(src_loc, 28, aw)
+    _d12_w32(src_loc, 32, ah)
+    _d12_w32(src_loc, 36, 1)
+    _d12_w32(src_loc, 40, row_pitch)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(_d12_vt(sc.list, 16)), sc.list, dst_loc, 0, 0, 0, src_loc, 0)
+    var barrier: Ptr
+    [unlock-memory-partial]:
+        barrier = @pfrombits(sc.scratch_barrier)
+    _d12_w32(barrier, 0, 0)
+    _d12_w32(barrier, 4, 0)
+    _d12_w64(barrier, 8, sc.image_texture)
+    _d12_w32(barrier, 16, 4294967295)
+    _d12_w32(barrier, 20, 1024)
+    _d12_w32(barrier, 24, 128)
+    _d12_w32(barrier, 28, 0)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(_d12_vt(sc.list, 26)), sc.list, 1, barrier)
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_d12_vt(sc.list, 9)), sc.list)
+    hr = _d12_u32(hr)
+    if hr != 0:
+        sc.last_hr = hr
+        sc.last_error = ERR_NO_DEVICE
+        _d12_release(staging)
+        return false
+    var slot: Ptr
+    [unlock-memory-partial]:
+        slot = @pfrombits(sc.scratch_slot)
+    _d12_w64(slot, 0, sc.list)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(_d12_vt(sc.queue, 10)), sc.queue, 1, slot)
+    sc.fence_value = sc.fence_value + 1
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_d12_vt(sc.queue, 14)), sc.queue, sc.fence, sc.fence_value)
+    hr = _d12_u32(hr)
+    if hr != 0 or _d12_wait_fence(sc, sc.fence_value) == false:
+        sc.last_hr = hr
+        _d12_release(staging)
+        return false
+    _d12_release(staging)
+    // SRV into the shader-visible heap (CreateShaderResourceView 18)
+    sc.last_stage = "CreateImageSrv[18]"
+    var srv_desc = _d12_zero(40)
+    _d12_w32(srv_desc, 0, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
+    _d12_w32(srv_desc, 4, 4)
+    _d12_w32(srv_desc, 8, 5768)
+    _d12_w32(srv_desc, 20, 1)
+    var cpu_out = _d12_zero(8)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(_d12_vt(sc.glyph_heap, 9)), sc.glyph_heap, cpu_out)
+    var cpu_handle = _d12_r64(cpu_out, 0) + sc.srv_size
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(_d12_vt(sc.device, 18)), sc.device, sc.image_texture, srv_desc, cpu_handle)
+    sc.image_version = version
+    sc.last_error = ERR_NONE
+    sc.last_hr = 0
+    sc.last_stage = "image-ready"
+    return true
+
+dfn _d12_image_vb_upload(sc: D3d12Swapchain, instances: [Float], count: Int) -> Bool:
+    if count == 0:
+        return true
+    if sc.image_vb == 0 or sc.image_capacity < count:
+        var capacity = count
+        if capacity < 1024:
+            capacity = 1024
+        sc.last_stage = "CreateImageVertexBuffer[27]"
+        var heap_props = _d12_zero(20)
+        _d12_w32(heap_props, 0, D3D12_HEAP_TYPE_UPLOAD)
+        var desc = _d12_zero(56)
+        _d12_w32(desc, 0, 1)
+        _d12_w64(desc, 16, capacity * D3D12_GLYPH_STRIDE_FLOATS * 4)
+        _d12_w32(desc, 24, 1)
+        _d12_w32(desc, 28, 65537)
+        _d12_w32(desc, 36, 1)
+        _d12_w32(desc, 44, 1)
+        var out = _d12_zero(8)
+        var hr = 0
+        var create_fn = _d12_vt(sc.device, 27)
+        var iid_resource = _d12_iid_resource()
+        [unlock-memory-partial]:
+            hr = @call_ptr(@pfrombits(create_fn), sc.device, heap_props, 0, desc, 2755, 0, iid_resource, out)
+        hr = _d12_u32(hr)
+        sc.last_hr = hr
+        if hr != 0:
+            sc.last_error = ERR_OUT_OF_MEMORY
+            return false
+        if sc.image_vb != 0:
+            _d12_release(sc.image_vb)
+        sc.image_vb = _d12_r64(out, 0)
+        sc.image_capacity = capacity
+    var mapped_out = _d12_zero(8)
+    var hr2 = 0
+    [unlock-memory-partial]:
+        hr2 = @call_ptr(@pfrombits(_d12_vt(sc.image_vb, 8)), sc.image_vb, 0, 0, mapped_out)
+    hr2 = _d12_u32(hr2)
+    sc.last_hr = hr2
+    if hr2 != 0:
+        sc.last_error = ERR_OUT_OF_MEMORY
+        return false
+    var base = _d12_r64(mapped_out, 0)
+    var i = 0
+    while i < count * D3D12_GLYPH_STRIDE_FLOATS:
+        [unlock-memory-partial]:
+            @store_f32(@pfrombits(base + 4 * i), instances[i])
+        i = i + 1
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(_d12_vt(sc.image_vb, 9)), sc.image_vb, 0, 0)
+    var gpu_va = 0
+    [unlock-memory-partial]:
+        gpu_va = @call_ptr(@pfrombits(_d12_vt(sc.image_vb, 11)), sc.image_vb)
+    var view: Ptr
+    [unlock-memory-partial]:
+        view = @pfrombits(sc.image_vb_view)
+    _d12_w64(view, 0, gpu_va)
+    _d12_w32(view, 8, count * D3D12_GLYPH_STRIDE_FLOATS * 4)
+    _d12_w32(view, 12, D3D12_GLYPH_STRIDE_FLOATS * 4)
+    return true
+
+// Present quads + glyphs (+ an optional RGBA image lane) in one
+// frame: quad draw first, then one instanced glyph draw sampling
+// the atlas, then one instanced image draw sampling the image
+// texture. atlas_version / image_version must change whenever the
+// respective contents change. Image instances use the glyph
+// 12-float shape (rect, UV, color tint); image pixels are RGBA8
+// sRGB bytes, one per channel, row-major.
+dfn d3d12_present_quads_glyphs(sc: D3d12Swapchain, bg_r: Float, bg_g: Float, bg_b: Float, quads: [Float], quad_count: Int, glyphs: [Float], glyph_count: Int, atlas_alpha: [Int], atlas_w: Int, atlas_h: Int, atlas_version: Int) -> Bool:
+    var no_image = make_array(0, 0.0)
+    var no_pixels = make_array(0, 0)
+    return _d12_present_quads_glyphs_image(sc, bg_r, bg_g, bg_b, quads, quad_count, glyphs, glyph_count, atlas_alpha, atlas_w, atlas_h, atlas_version, no_image, 0, no_pixels, 0, 0, 0)
+
+dfn d3d12_present_quads_glyphs_image(sc: D3d12Swapchain, bg_r: Float, bg_g: Float, bg_b: Float, quads: [Float], quad_count: Int, glyphs: [Float], glyph_count: Int, atlas_alpha: [Int], atlas_w: Int, atlas_h: Int, atlas_version: Int, images: [Float], image_count: Int, image_pixels: [Int], image_w: Int, image_h: Int, image_version: Int) -> Bool:
+    return _d12_present_quads_glyphs_image(sc, bg_r, bg_g, bg_b, quads, quad_count, glyphs, glyph_count, atlas_alpha, atlas_w, atlas_h, atlas_version, images, image_count, image_pixels, image_w, image_h, image_version)
+
+dfn _d12_present_quads_glyphs_image(sc: D3d12Swapchain, bg_r: Float, bg_g: Float, bg_b: Float, quads: [Float], quad_count: Int, glyphs: [Float], glyph_count: Int, atlas_alpha: [Int], atlas_w: Int, atlas_h: Int, atlas_version: Int, images: [Float], image_count: Int, image_pixels: [Int], image_w: Int, image_h: Int, image_version: Int) -> Bool:
+    if sc.device == 0 or sc.swapchain == 0 or sc.list == 0 or sc.scratch_color == 0:
+        sc.last_error = ERR_NO_DEVICE
+        return false
+    if quad_count < 0 or glyph_count < 0 or image_count < 0 or len(quads) < quad_count * D3D12_QUAD_STRIDE_FLOATS or len(glyphs) < glyph_count * D3D12_GLYPH_STRIDE_FLOATS or len(images) < image_count * D3D12_GLYPH_STRIDE_FLOATS or atlas_w <= 0 or atlas_h <= 0 or len(atlas_alpha) < atlas_w * atlas_h or (image_count > 0 and (image_w <= 0 or image_h <= 0 or len(image_pixels) < image_w * image_h * 4)):
+        sc.last_stage = "glyph-lane-validate"
+        sc.last_error = ERR_INVALID_DESC
+        return false
+    var color: Ptr
+    [unlock-memory-partial]:
+        color = @pfrombits(sc.scratch_color)
+    [unlock-memory-partial]:
+        @store_f32(color, pow(bg_r, 2.2))
+        @store_f32(@pfrombits(sc.scratch_color + 4), pow(bg_g, 2.2))
+        @store_f32(@pfrombits(sc.scratch_color + 8), pow(bg_b, 2.2))
+        @store_f32(@pfrombits(sc.scratch_color + 12), 1.0)
+    if _d12_quad_pipeline(sc) == false:
+        return false
+    if _d12_glyph_pipeline(sc) == false:
+        return false
+    if _d12_glyph_atlas_upload(sc, atlas_alpha, atlas_w, atlas_h, atlas_version) == false:
+        return false
+    if _d12_quad_upload(sc, quads, quad_count) == false:
+        return false
+    if _d12_glyph_upload(sc, glyphs, glyph_count) == false:
+        return false
+    if image_count > 0 and _d12_image_upload(sc, image_pixels, image_w, image_h, image_version) == false:
+        return false
+    if _d12_image_vb_upload(sc, images, image_count) == false:
+        return false
+    if _d12_frame_begin(sc) == false:
+        return false
+    var viewport: Ptr
+    [unlock-memory-partial]:
+        viewport = @pfrombits(sc.quad_viewport)
+        @store_f32(viewport, 0.0)
+        @store_f32(@pfrombits(sc.quad_viewport + 4), 0.0)
+        @store_f32(@pfrombits(sc.quad_viewport + 8), float(sc.width))
+        @store_f32(@pfrombits(sc.quad_viewport + 12), float(sc.height))
+        @store_f32(@pfrombits(sc.quad_viewport + 16), 0.0)
+        @store_f32(@pfrombits(sc.quad_viewport + 20), 1.0)
+    var scissor: Ptr
+    [unlock-memory-partial]:
+        scissor = @pfrombits(sc.quad_scissor)
+    _d12_w32(scissor, 0, 0)
+    _d12_w32(scissor, 4, 0)
+    _d12_w32(scissor, 8, sc.width)
+    _d12_w32(scissor, 12, sc.height)
+    var constants: Ptr
+    [unlock-memory-partial]:
+        constants = @pfrombits(sc.quad_constants)
+        @store_f32(constants, float(sc.width))
+        @store_f32(@pfrombits(sc.quad_constants + 4), float(sc.height))
+    if quad_count > 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 25)), sc.list, sc.quad_pso)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 30)), sc.list, sc.quad_root)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 36)), sc.list, 0, 2, constants, 0)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 21)), sc.list, 1, viewport)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 22)), sc.list, 1, scissor)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 20)), sc.list, 4)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 44)), sc.list, 0, 1, @pfrombits(sc.quad_vb_view))
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 12)), sc.list, 6, quad_count, 0, 0)
+    if glyph_count > 0:
+        var heap_slot = _d12_zero(8)
+        _d12_w64(heap_slot, 0, sc.glyph_heap)
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 25)), sc.list, sc.glyph_pso)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 28)), sc.list, 1, heap_slot)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 30)), sc.list, sc.glyph_root)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 36)), sc.list, 0, 2, constants, 0)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 32)), sc.list, 1, sc.glyph_srv_gpu)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 21)), sc.list, 1, viewport)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 22)), sc.list, 1, scissor)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 20)), sc.list, 4)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 44)), sc.list, 0, 1, @pfrombits(sc.glyph_vb_view))
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 12)), sc.list, 6, glyph_count, 0, 0)
+    if image_count > 0:
+        var heap_slot2 = _d12_zero(8)
+        _d12_w64(heap_slot2, 0, sc.glyph_heap)
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 25)), sc.list, sc.glyph_pso)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 28)), sc.list, 1, heap_slot2)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 30)), sc.list, sc.glyph_root)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 36)), sc.list, 0, 2, constants, 0)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 32)), sc.list, 1, sc.image_srv_gpu)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 21)), sc.list, 1, viewport)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 22)), sc.list, 1, scissor)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 20)), sc.list, 4)
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 44)), sc.list, 0, 1, @pfrombits(sc.image_vb_view))
+            @call_ptr(@pfrombits(_d12_vt(sc.list, 12)), sc.list, 6, image_count, 0, 0)
+    return _d12_frame_end(sc)
+
+dfn d3d12_swapchain_close(sc: D3d12Swapchain) -> Unit:
+    if sc.fence != 0 and sc.fence_value > 0:
+        _d12_wait_fence(sc, sc.fence_value)
+    _d12_pump_messages(sc)
+    _d12_release(sc.image_vb)
+    _d12_release(sc.image_texture)
+    _d12_release(sc.glyph_vb)
+    _d12_release(sc.glyph_atlas)
+    _d12_release(sc.glyph_heap)
+    _d12_release(sc.glyph_pso)
+    _d12_release(sc.glyph_root)
+    _d12_release(sc.quad_vb)
+    _d12_release(sc.quad_pso)
+    _d12_release(sc.quad_root)
+    _d12_release(sc.fence)
+    _d12_release(sc.list)
+    _d12_release(sc.allocator)
+    _d12_release(sc.buffer0)
+    _d12_release(sc.buffer1)
+    _d12_release(sc.rtv_heap)
+    _d12_release(sc.swapchain3)
+    _d12_release(sc.swapchain)
+    _d12_release(sc.queue)
+    _d12_release(sc.factory)
+    _d12_release(sc.device)
+    if sc.fence_event != 0:
+        var kernel32 = @dlopen("kernel32.dll")
+        var close_handle = _d12_sym(kernel32, "CloseHandle")
+        if close_handle != 0:
+            [unlock-memory-partial]:
+                @call_ptr(@pfrombits(close_handle), sc.fence_event)
+    if sc.hwnd != 0:
+        var user32 = @dlopen("user32.dll")
+        var destroy = _d12_sym(user32, "DestroyWindow")
+        if destroy != 0:
+            [unlock-memory-partial]:
+                @call_ptr(@pfrombits(destroy), sc.hwnd)

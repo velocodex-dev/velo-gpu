@@ -1,0 +1,670 @@
+// velo-gpu Vulkan glyph-atlas sampling: presents one flat quad
+// lane plus one flat glyph lane in a single render pass -- the
+// quad draw first, then one instanced glyph draw sampling an R8
+// alpha atlas (the velo-ui GlyphAtlas shape) through a combined
+// image sampler. Headless offscreen + readback, like vulkan_quad.
+// SPIR-V is embedded (quad_spirv.velo + glyph_spirv.velo, generated
+// from shaders/*.vert|frag); no shader compiler, no C shim, no
+// link-time Vulkan at runtime.
+//
+// Quad instance = 10 floats: rect(x,y,w,h) color(r,g,b,a) radius pad.
+// Glyph instance = 12 floats: rect(x,y,w,h) uv(u0,v0,u1,v1)
+// color(r,g,b,a). Colors are sRGB 0..1 (linearized in shader, sRGB attachment), geometry in pixels,
+// viewport as push constants. The atlas alpha is uploaded through
+// a staging buffer with explicit layout barriers
+// (UNDEFINED -> TRANSFER_DST -> SHADER_READ_ONLY) before the pass.
+
+import "vulkan.velo"
+import "vulkan_quad.velo"
+import "quad_spirv.velo"
+import "glyph_spirv.velo"
+
+const GLYPH_STRIDE_FLOATS = 12
+
+dfn _vg_sym(d: VkGpu, name: Str) -> Int:
+    return vk_h_sym(d.lib, name)
+
+// One host-visible coherent buffer, created + bound. (0, 0) on
+// failure with last_error set.
+dfn _vg_host_buffer(d: VkGpu, size: Int, usage: Int) -> (Int, Int):
+    var out = vk_h_zero(8)
+    var rc = 0
+    var bci = vk_h_zero(56)
+    vk_h_w32(bci, 0, 12)
+    vk_h_w64(bci, 24, size)
+    vk_h_w32(bci, 32, usage)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_buffer), d.device, bci, 0, out)
+    if rc != 0:
+        d.last_error = ERR_OUT_OF_MEMORY
+        return (0, 0)
+    var buffer = vk_h_r64(out, 0)
+    var req = vk_h_zero(24)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_buffer_mem_req), d.device, buffer, req)
+    var mtype = vk_h_mem_type(d, vk_h_r32(req, 16), 6)
+    if mtype < 0:
+        d.last_error = ERR_OUT_OF_MEMORY
+        return (0, 0)
+    var mem = vk_h_alloc(d, vk_h_r64(req, 0), mtype)
+    if mem == 0:
+        return (0, 0)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_bind_buffer_mem), d.device, buffer, mem, 0)
+    return (buffer, mem)
+
+dfn _vg_write_floats(d: VkGpu, mem: Int, data: [Float], count: Int) -> Bool:
+    var size = count * 4
+    if size <= 0:
+        size = 4
+    var mapped = vk_h_zero(8)
+    var rc = 0
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_map_mem), d.device, mem, 0, size, 0, mapped)
+    if rc != 0:
+        return false
+    var base = vk_h_r64(mapped, 0)
+    var i = 0
+    while i < count:
+        [unlock-memory-partial]:
+            @store_f32(@pfrombits(base + 4 * i), data[i])
+        i = i + 1
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_unmap_mem), d.device, mem)
+    return true
+
+dfn _vg_write_bytes(d: VkGpu, mem: Int, data: [Int], count: Int) -> Bool:
+    var size = count
+    if size <= 0:
+        size = 4
+    var mapped = vk_h_zero(8)
+    var rc = 0
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_map_mem), d.device, mem, 0, size, 0, mapped)
+    if rc != 0:
+        return false
+    var base = vk_h_r64(mapped, 0)
+    var i = 0
+    while i < count:
+        [unlock-memory-partial]:
+            @store_u8(@pfrombits(base + i), data[i] & 255)
+        i = i + 1
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_unmap_mem), d.device, mem)
+    return true
+
+// One instanced graphics pipeline over the shared render pass:
+// three instanced attributes (formats/offsets per lane), alpha
+// blend, viewport state baked for (width, height). 0 on failure.
+dfn _vg_pipeline(d: VkGpu, s_create: Int, vert_mod: Int, frag_mod: Int, layout: Int, rpass: Int, width: Int, height: Int, stride_floats: Int, formats: [Int], offsets: [Int]) -> Int:
+    var main_name = vk_h_zero(8)
+    [unlock-memory-partial]:
+        @store_u8(@pfrombits(@pbits(main_name) + 0), 109)
+        @store_u8(@pfrombits(@pbits(main_name) + 1), 97)
+        @store_u8(@pfrombits(@pbits(main_name) + 2), 105)
+        @store_u8(@pfrombits(@pbits(main_name) + 3), 110)
+    var stages = vk_h_zero(96)
+    vk_h_w32(stages, 0, 18)
+    vk_h_w32(stages, 20, 1)
+    vk_h_w64(stages, 24, vert_mod)
+    [unlock-memory-partial]:
+        vk_h_w64(stages, 32, @pbits(main_name))
+    vk_h_w32(stages, 48, 18)
+    vk_h_w32(stages, 68, 16)
+    vk_h_w64(stages, 72, frag_mod)
+    [unlock-memory-partial]:
+        vk_h_w64(stages, 80, @pbits(main_name))
+    var binding = vk_h_zero(12)
+    vk_h_w32(binding, 4, stride_floats * 4)
+    vk_h_w32(binding, 8, 1)
+    var attrs = vk_h_zero(48)
+    var ai = 0
+    while ai < 3:
+        vk_h_w32(attrs, 16 * ai, ai)
+        vk_h_w32(attrs, 16 * ai + 8, formats[ai])
+        vk_h_w32(attrs, 16 * ai + 12, offsets[ai])
+        ai = ai + 1
+    var vinput = vk_h_zero(48)
+    vk_h_w32(vinput, 0, 19)
+    vk_h_w32(vinput, 20, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(vinput, 24, @pbits(binding))
+    vk_h_w32(vinput, 32, 3)
+    [unlock-memory-partial]:
+        vk_h_w64(vinput, 40, @pbits(attrs))
+    var iasm = vk_h_zero(32)
+    vk_h_w32(iasm, 0, 20)
+    vk_h_w32(iasm, 20, 3)
+    var viewport = vk_h_zero(24)
+    vk_h_wf32(viewport, 8, float(width))
+    vk_h_wf32(viewport, 12, float(height))
+    vk_h_wf32(viewport, 20, 1.0)
+    var scissor = vk_h_zero(16)
+    vk_h_w32(scissor, 8, width)
+    vk_h_w32(scissor, 12, height)
+    var vpstate = vk_h_zero(48)
+    vk_h_w32(vpstate, 0, 22)
+    vk_h_w32(vpstate, 20, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(vpstate, 24, @pbits(viewport))
+    vk_h_w32(vpstate, 32, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(vpstate, 40, @pbits(scissor))
+    var rast = vk_h_zero(64)
+    vk_h_w32(rast, 0, 23)
+    vk_h_wf32(rast, 56, 1.0)
+    var msaa = vk_h_zero(48)
+    vk_h_w32(msaa, 0, 24)
+    vk_h_w32(msaa, 20, 1)
+    var blend_att = vk_h_zero(32)
+    vk_h_w32(blend_att, 0, 1)
+    vk_h_w32(blend_att, 4, 1)
+    vk_h_w32(blend_att, 8, 7)
+    vk_h_w32(blend_att, 16, 1)
+    vk_h_w32(blend_att, 20, 7)
+    vk_h_w32(blend_att, 28, 15)
+    var blend = vk_h_zero(56)
+    vk_h_w32(blend, 0, 26)
+    vk_h_w32(blend, 28, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(blend, 32, @pbits(blend_att))
+    var gpci = vk_h_zero(144)
+    vk_h_w32(gpci, 0, 28)
+    vk_h_w32(gpci, 20, 2)
+    [unlock-memory-partial]:
+        vk_h_w64(gpci, 24, @pbits(stages))
+        vk_h_w64(gpci, 32, @pbits(vinput))
+        vk_h_w64(gpci, 40, @pbits(iasm))
+        vk_h_w64(gpci, 56, @pbits(vpstate))
+        vk_h_w64(gpci, 64, @pbits(rast))
+        vk_h_w64(gpci, 72, @pbits(msaa))
+        vk_h_w64(gpci, 88, @pbits(blend))
+    vk_h_w64(gpci, 104, layout)
+    vk_h_w64(gpci, 112, rpass)
+    var out = vk_h_zero(8)
+    var rc = 0
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(s_create), d.device, 0, 1, gpci, 0, out)
+    if rc != 0:
+        return 0
+    return vk_h_r64(out, 0)
+
+// vk_draw_quads_glyphs renders `quad_count` quad instances then
+// `glyph_count` glyph instances (sampling the atlas_alpha R8
+// texture, atlas_w x atlas_h, row-major one byte per texel) over
+// a cleared offscreen target in one render pass, and returns
+// width*height packed RGBA pixels (r | g<<8 | b<<16 | a<<24).
+// Either lane may be empty. Empty array + last_error on failure
+// (fail-closed, never a panic on the contract surface).
+dfn vk_draw_quads_glyphs(d: VkGpu, width: Int, height: Int, bg_r: Float, bg_g: Float, bg_b: Float, quad_instances: [Float], quad_count: Int, glyph_instances: [Float], glyph_count: Int, atlas_alpha: [Int], atlas_w: Int, atlas_h: Int) -> [Int]:
+    // Stash clear color in heap memory up front: Float parameters
+    // are not reliably preserved across the many FFI calls below.
+    var clear_stash = vk_h_zero(16)
+    [unlock-memory-partial]:
+        @store_f32(clear_stash, vk_srgb_lin(bg_r))
+        @store_f32(@pfrombits(@pbits(clear_stash) + 4), vk_srgb_lin(bg_g))
+        @store_f32(@pfrombits(@pbits(clear_stash) + 8), vk_srgb_lin(bg_b))
+        @store_f32(@pfrombits(@pbits(clear_stash) + 12), 1.0)
+    var empty = make_array(0, 0)
+    if d.device == 0:
+        d.last_error = ERR_NO_DEVICE
+        return empty
+    if width <= 0 or height <= 0 or quad_count < 0 or glyph_count < 0:
+        d.last_error = ERR_INVALID_DESC
+        return empty
+    if len(quad_instances) < quad_count * QUAD_STRIDE_FLOATS or len(glyph_instances) < glyph_count * GLYPH_STRIDE_FLOATS:
+        d.last_error = ERR_INVALID_DESC
+        return empty
+    if glyph_count > 0 and (atlas_w <= 0 or atlas_h <= 0 or len(atlas_alpha) < atlas_w * atlas_h):
+        d.last_error = ERR_INVALID_DESC
+        return empty
+    var s_shader = _vg_sym(d, "vkCreateShaderModule")
+    var s_destroy_shader = _vg_sym(d, "vkDestroyShaderModule")
+    var s_pipeline_layout = _vg_sym(d, "vkCreatePipelineLayout")
+    var s_destroy_layout = _vg_sym(d, "vkDestroyPipelineLayout")
+    var s_graphics_pipelines = _vg_sym(d, "vkCreateGraphicsPipelines")
+    var s_destroy_pipeline = _vg_sym(d, "vkDestroyPipeline")
+    var s_create_sampler = _vg_sym(d, "vkCreateSampler")
+    var s_destroy_sampler = _vg_sym(d, "vkDestroySampler")
+    var s_create_dsl = _vg_sym(d, "vkCreateDescriptorSetLayout")
+    var s_destroy_dsl = _vg_sym(d, "vkDestroyDescriptorSetLayout")
+    var s_create_pool = _vg_sym(d, "vkCreateDescriptorPool")
+    var s_destroy_pool = _vg_sym(d, "vkDestroyDescriptorPool")
+    var s_alloc_sets = _vg_sym(d, "vkAllocateDescriptorSets")
+    var s_update_sets = _vg_sym(d, "vkUpdateDescriptorSets")
+    var s_cmd_bind_pipeline = _vg_sym(d, "vkCmdBindPipeline")
+    var s_cmd_bind_vb = _vg_sym(d, "vkCmdBindVertexBuffers")
+    var s_cmd_bind_sets = _vg_sym(d, "vkCmdBindDescriptorSets")
+    var s_cmd_push = _vg_sym(d, "vkCmdPushConstants")
+    var s_cmd_draw = _vg_sym(d, "vkCmdDraw")
+    var s_cmd_barrier = _vg_sym(d, "vkCmdPipelineBarrier")
+    var s_cmd_copy_buf_image = _vg_sym(d, "vkCmdCopyBufferToImage")
+    if s_shader == 0 or s_graphics_pipelines == 0 or s_cmd_draw == 0 or s_create_sampler == 0 or s_cmd_barrier == 0 or s_cmd_copy_buf_image == 0:
+        d.last_error = ERR_NO_DEVICE
+        return empty
+    var out = vk_h_zero(8)
+    var rc = 0
+    // ---- offscreen target (same shape as vk_draw_quads) ----
+    var ici = vk_h_zero(88)
+    vk_h_w32(ici, 0, 14)
+    vk_h_w32(ici, 20, 1)
+    vk_h_w32(ici, 24, 43)
+    vk_h_w32(ici, 28, width)
+    vk_h_w32(ici, 32, height)
+    vk_h_w32(ici, 36, 1)
+    vk_h_w32(ici, 40, 1)
+    vk_h_w32(ici, 44, 1)
+    vk_h_w32(ici, 48, 1)
+    vk_h_w32(ici, 56, 17)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_image), d.device, ici, 0, out)
+    if rc != 0:
+        d.last_error = ERR_OUT_OF_MEMORY
+        return empty
+    var image = vk_h_r64(out, 0)
+    var req = vk_h_zero(24)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_image_mem_req), d.device, image, req)
+    var img_type = vk_h_mem_type(d, vk_h_r32(req, 16), 1)
+    if img_type < 0:
+        img_type = vk_h_mem_type(d, vk_h_r32(req, 16), 0)
+    var img_mem = vk_h_alloc(d, vk_h_r64(req, 0), img_type)
+    if img_mem == 0:
+        return empty
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_bind_image_mem), d.device, image, img_mem, 0)
+    var ivci = vk_h_zero(80)
+    vk_h_w32(ivci, 0, 15)
+    vk_h_w64(ivci, 24, image)
+    vk_h_w32(ivci, 32, 1)
+    vk_h_w32(ivci, 36, 43)
+    vk_h_w32(ivci, 56, 1)
+    vk_h_w32(ivci, 64, 1)
+    vk_h_w32(ivci, 72, 1)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_image_view), d.device, ivci, 0, out)
+    var view = vk_h_r64(out, 0)
+    var att = vk_h_zero(36)
+    vk_h_w32(att, 4, 43)
+    vk_h_w32(att, 8, 1)
+    vk_h_w32(att, 12, 1)
+    vk_h_w32(att, 16, 0)
+    vk_h_w32(att, 20, 2)
+    vk_h_w32(att, 24, 1)
+    vk_h_w32(att, 32, 6)
+    var ref = vk_h_zero(8)
+    vk_h_w32(ref, 4, 2)
+    var sub = vk_h_zero(72)
+    vk_h_w32(sub, 24, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(sub, 32, @pbits(ref))
+    var dep = vk_h_zero(28)
+    vk_h_w32(dep, 4, 0 - 1)
+    vk_h_w32(dep, 8, 1024)
+    vk_h_w32(dep, 12, 4096)
+    vk_h_w32(dep, 16, 256)
+    vk_h_w32(dep, 20, 2048)
+    var rpci = vk_h_zero(64)
+    vk_h_w32(rpci, 0, 38)
+    vk_h_w32(rpci, 20, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(rpci, 24, @pbits(att))
+    vk_h_w32(rpci, 32, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(rpci, 40, @pbits(sub))
+    vk_h_w32(rpci, 48, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(rpci, 56, @pbits(dep))
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_render_pass), d.device, rpci, 0, out)
+    var rpass = vk_h_r64(out, 0)
+    var att_arr = vk_h_zero(8)
+    vk_h_w64(att_arr, 0, view)
+    var fbci = vk_h_zero(64)
+    vk_h_w32(fbci, 0, 37)
+    vk_h_w64(fbci, 24, rpass)
+    vk_h_w32(fbci, 32, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(fbci, 40, @pbits(att_arr))
+    vk_h_w32(fbci, 48, width)
+    vk_h_w32(fbci, 52, height)
+    vk_h_w32(fbci, 56, 1)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_framebuffer), d.device, fbci, 0, out)
+    var fbuf = vk_h_r64(out, 0)
+    // ---- buffers: readback, quad lane, glyph lane, atlas staging ----
+    var buf_size = width * height * 4
+    var readback = _vg_host_buffer(d, buf_size, 2)
+    if readback.0 == 0:
+        return empty
+    var quad_vb_size = quad_count * QUAD_STRIDE_FLOATS * 4
+    if quad_vb_size <= 0:
+        quad_vb_size = 4
+    var quad_vb = _vg_host_buffer(d, quad_vb_size, 128)
+    if quad_vb.0 == 0 or not _vg_write_floats(d, quad_vb.1, quad_instances, quad_count * QUAD_STRIDE_FLOATS):
+        d.last_error = ERR_OUT_OF_MEMORY
+        return empty
+    var glyph_vb_size = glyph_count * GLYPH_STRIDE_FLOATS * 4
+    if glyph_vb_size <= 0:
+        glyph_vb_size = 4
+    var glyph_vb = _vg_host_buffer(d, glyph_vb_size, 128)
+    if glyph_vb.0 == 0 or not _vg_write_floats(d, glyph_vb.1, glyph_instances, glyph_count * GLYPH_STRIDE_FLOATS):
+        d.last_error = ERR_OUT_OF_MEMORY
+        return empty
+    var atlas_size = atlas_w * atlas_h
+    if atlas_size <= 0:
+        atlas_size = 4
+    var staging = _vg_host_buffer(d, atlas_size, 1)
+    if staging.0 == 0 or not _vg_write_bytes(d, staging.1, atlas_alpha, atlas_w * atlas_h):
+        d.last_error = ERR_OUT_OF_MEMORY
+        return empty
+    // ---- atlas image: R8_UNORM (9), sampled + transfer dst ----
+    var aw = atlas_w
+    var ah = atlas_h
+    if aw <= 0:
+        aw = 1
+    if ah <= 0:
+        ah = 1
+    var aici = vk_h_zero(88)
+    vk_h_w32(aici, 0, 14)
+    vk_h_w32(aici, 20, 1)
+    vk_h_w32(aici, 24, 9)
+    vk_h_w32(aici, 28, aw)
+    vk_h_w32(aici, 32, ah)
+    vk_h_w32(aici, 36, 1)
+    vk_h_w32(aici, 40, 1)
+    vk_h_w32(aici, 44, 1)
+    vk_h_w32(aici, 48, 1)
+    vk_h_w32(aici, 56, 6)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_image), d.device, aici, 0, out)
+    if rc != 0:
+        d.last_error = ERR_OUT_OF_MEMORY
+        return empty
+    var atlas_image = vk_h_r64(out, 0)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_image_mem_req), d.device, atlas_image, req)
+    var atlas_type = vk_h_mem_type(d, vk_h_r32(req, 16), 1)
+    if atlas_type < 0:
+        atlas_type = vk_h_mem_type(d, vk_h_r32(req, 16), 0)
+    var atlas_mem = vk_h_alloc(d, vk_h_r64(req, 0), atlas_type)
+    if atlas_mem == 0:
+        return empty
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_bind_image_mem), d.device, atlas_image, atlas_mem, 0)
+    var aivci = vk_h_zero(80)
+    vk_h_w32(aivci, 0, 15)
+    vk_h_w64(aivci, 24, atlas_image)
+    vk_h_w32(aivci, 32, 1)
+    vk_h_w32(aivci, 36, 9)
+    vk_h_w32(aivci, 56, 1)
+    vk_h_w32(aivci, 64, 1)
+    vk_h_w32(aivci, 72, 1)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_image_view), d.device, aivci, 0, out)
+    var atlas_view = vk_h_r64(out, 0)
+    // sampler: linear, clamp-to-edge (the atlas gutter keeps linear
+    // filtering from bleeding a neighbouring glyph)
+    var sci = vk_h_zero(80)
+    vk_h_w32(sci, 0, 31)
+    vk_h_w32(sci, 20, 1)
+    vk_h_w32(sci, 24, 1)
+    vk_h_w32(sci, 32, 2)
+    vk_h_w32(sci, 36, 2)
+    vk_h_w32(sci, 40, 2)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(s_create_sampler), d.device, sci, 0, out)
+    if rc != 0:
+        d.last_error = ERR_SUBMIT_FAILED
+        return empty
+    var sampler = vk_h_r64(out, 0)
+    // descriptor set layout: set 0 binding 0 combined image sampler,
+    // fragment stage
+    var dsl_binding = vk_h_zero(24)
+    vk_h_w32(dsl_binding, 4, 1)
+    vk_h_w32(dsl_binding, 8, 1)
+    vk_h_w32(dsl_binding, 12, 16)
+    var dsl_ci = vk_h_zero(32)
+    vk_h_w32(dsl_ci, 0, 32)
+    vk_h_w32(dsl_ci, 20, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(dsl_ci, 24, @pbits(dsl_binding))
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(s_create_dsl), d.device, dsl_ci, 0, out)
+    if rc != 0:
+        d.last_error = ERR_SUBMIT_FAILED
+        return empty
+    var dsl = vk_h_r64(out, 0)
+    var pool_size = vk_h_zero(8)
+    vk_h_w32(pool_size, 0, 1)
+    vk_h_w32(pool_size, 4, 1)
+    var pool_ci = vk_h_zero(40)
+    vk_h_w32(pool_ci, 0, 33)
+    vk_h_w32(pool_ci, 20, 1)
+    vk_h_w32(pool_ci, 24, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(pool_ci, 32, @pbits(pool_size))
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(s_create_pool), d.device, pool_ci, 0, out)
+    if rc != 0:
+        d.last_error = ERR_SUBMIT_FAILED
+        return empty
+    var desc_pool = vk_h_r64(out, 0)
+    var dsl_arr = vk_h_zero(8)
+    vk_h_w64(dsl_arr, 0, dsl)
+    var set_ai = vk_h_zero(40)
+    vk_h_w32(set_ai, 0, 34)
+    vk_h_w64(set_ai, 16, desc_pool)
+    vk_h_w32(set_ai, 24, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(set_ai, 32, @pbits(dsl_arr))
+    var set_arr = vk_h_zero(8)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(s_alloc_sets), d.device, set_ai, set_arr)
+    if rc != 0:
+        d.last_error = ERR_SUBMIT_FAILED
+        return empty
+    var desc_set = vk_h_r64(set_arr, 0)
+    var image_info = vk_h_zero(24)
+    vk_h_w64(image_info, 0, sampler)
+    vk_h_w64(image_info, 8, atlas_view)
+    vk_h_w32(image_info, 16, 5)
+    var write_set = vk_h_zero(64)
+    vk_h_w32(write_set, 0, 35)
+    vk_h_w64(write_set, 16, desc_set)
+    vk_h_w32(write_set, 32, 1)
+    vk_h_w32(write_set, 36, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(write_set, 40, @pbits(image_info))
+        @call_ptr(@pfrombits(s_update_sets), d.device, 1, write_set, 0, 0)
+    // ---- pipeline layouts + pipelines ----
+    var push_range = vk_h_zero(12)
+    vk_h_w32(push_range, 0, 1)
+    vk_h_w32(push_range, 8, 8)
+    var quad_layout_ci = vk_h_zero(48)
+    vk_h_w32(quad_layout_ci, 0, 30)
+    vk_h_w32(quad_layout_ci, 32, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(quad_layout_ci, 40, @pbits(push_range))
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(s_pipeline_layout), d.device, quad_layout_ci, 0, out)
+    var quad_layout = vk_h_r64(out, 0)
+    var glyph_layout_ci = vk_h_zero(48)
+    vk_h_w32(glyph_layout_ci, 0, 30)
+    vk_h_w32(glyph_layout_ci, 20, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(glyph_layout_ci, 24, @pbits(dsl_arr))
+    vk_h_w32(glyph_layout_ci, 32, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(glyph_layout_ci, 40, @pbits(push_range))
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(s_pipeline_layout), d.device, glyph_layout_ci, 0, out)
+    var glyph_layout = vk_h_r64(out, 0)
+    var quad_vert = vk_shader_module(d, s_shader, quad_vert_spirv())
+    var quad_frag = vk_shader_module(d, s_shader, quad_frag_spirv())
+    var glyph_vert = vk_shader_module(d, s_shader, glyph_vert_spirv())
+    var glyph_frag = vk_shader_module(d, s_shader, glyph_frag_spirv())
+    if quad_vert == 0 or quad_frag == 0 or glyph_vert == 0 or glyph_frag == 0:
+        d.last_error = ERR_SUBMIT_FAILED
+        return empty
+    var quad_pipeline = _vg_pipeline(d, s_graphics_pipelines, quad_vert, quad_frag, quad_layout, rpass, width, height, QUAD_STRIDE_FLOATS, [109, 109, 103], [0, 16, 32])
+    var glyph_pipeline = _vg_pipeline(d, s_graphics_pipelines, glyph_vert, glyph_frag, glyph_layout, rpass, width, height, GLYPH_STRIDE_FLOATS, [109, 109, 109], [0, 16, 32])
+    if quad_pipeline == 0 or glyph_pipeline == 0:
+        d.last_error = ERR_SUBMIT_FAILED
+        return empty
+    // ---- command buffer: atlas upload, clear, quad draw, glyph
+    // draw sampling the atlas, copy target to readback ----
+    var cpci = vk_h_zero(24)
+    vk_h_w32(cpci, 0, 39)
+    vk_h_w32(cpci, 16, 2)
+    vk_h_w32(cpci, 20, d.queue_family)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_cmd_pool), d.device, cpci, 0, out)
+    var pool = vk_h_r64(out, 0)
+    var cbai = vk_h_zero(32)
+    vk_h_w32(cbai, 0, 40)
+    vk_h_w64(cbai, 16, pool)
+    vk_h_w32(cbai, 28, 1)
+    var cmd_arr = vk_h_zero(8)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_alloc_cmd_bufs), d.device, cbai, cmd_arr)
+    var cmd = vk_h_r64(cmd_arr, 0)
+    var cbbi = vk_h_zero(32)
+    vk_h_w32(cbbi, 0, 42)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_begin_cmd), cmd, cbbi)
+    // atlas barrier UNDEFINED -> TRANSFER_DST, copy staging in,
+    // barrier TRANSFER_DST -> SHADER_READ_ONLY for the fragment stage
+    var barrier = vk_h_zero(72)
+    vk_h_w32(barrier, 0, 45)
+    vk_h_w32(barrier, 24, 0)
+    vk_h_w32(barrier, 28, 7)
+    vk_h_w32(barrier, 32, 0 - 1)
+    vk_h_w32(barrier, 36, 0 - 1)
+    vk_h_w64(barrier, 40, atlas_image)
+    vk_h_w32(barrier, 48, 1)
+    vk_h_w32(barrier, 56, 1)
+    vk_h_w32(barrier, 64, 1)
+    var upload_region = vk_h_zero(56)
+    vk_h_w32(upload_region, 16, 1)
+    vk_h_w32(upload_region, 28, 1)
+    vk_h_w32(upload_region, 44, aw)
+    vk_h_w32(upload_region, 48, ah)
+    vk_h_w32(upload_region, 52, 1)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(s_cmd_barrier), cmd, 1, 4096, 0, 0, 0, 0, 0, 1, barrier)
+        @call_ptr(@pfrombits(s_cmd_copy_buf_image), cmd, staging.0, atlas_image, 7, 1, upload_region)
+    vk_h_w32(barrier, 16, 4096)
+    vk_h_w32(barrier, 20, 32)
+    vk_h_w32(barrier, 24, 7)
+    vk_h_w32(barrier, 28, 5)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(s_cmd_barrier), cmd, 4096, 128, 0, 0, 0, 0, 0, 1, barrier)
+    var push_data = vk_h_zero(8)
+    vk_h_wf32(push_data, 0, float(width))
+    vk_h_wf32(push_data, 4, float(height))
+    var rpbi = vk_h_zero(64)
+    vk_h_w32(rpbi, 0, 43)
+    vk_h_w64(rpbi, 16, rpass)
+    vk_h_w64(rpbi, 24, fbuf)
+    vk_h_w32(rpbi, 40, width)
+    vk_h_w32(rpbi, 44, height)
+    vk_h_w32(rpbi, 48, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(rpbi, 56, @pbits(clear_stash))
+    var vb_arr = vk_h_zero(8)
+    var vb_off = vk_h_zero(8)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_cmd_begin_rp), cmd, rpbi, 0)
+    if quad_count > 0:
+        vk_h_w64(vb_arr, 0, quad_vb.0)
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(s_cmd_bind_pipeline), cmd, 0, quad_pipeline)
+            @call_ptr(@pfrombits(s_cmd_bind_vb), cmd, 0, 1, vb_arr, vb_off)
+            @call_ptr(@pfrombits(s_cmd_push), cmd, quad_layout, 1, 0, 8, push_data)
+            @call_ptr(@pfrombits(s_cmd_draw), cmd, 6, quad_count, 0, 0)
+    if glyph_count > 0:
+        vk_h_w64(vb_arr, 0, glyph_vb.0)
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(s_cmd_bind_pipeline), cmd, 0, glyph_pipeline)
+            @call_ptr(@pfrombits(s_cmd_bind_sets), cmd, 0, glyph_layout, 0, 1, set_arr, 0, 0)
+            @call_ptr(@pfrombits(s_cmd_bind_vb), cmd, 0, 1, vb_arr, vb_off)
+            @call_ptr(@pfrombits(s_cmd_push), cmd, glyph_layout, 1, 0, 8, push_data)
+            @call_ptr(@pfrombits(s_cmd_draw), cmd, 6, glyph_count, 0, 0)
+    var copy_region = vk_h_zero(56)
+    vk_h_w32(copy_region, 16, 1)
+    vk_h_w32(copy_region, 28, 1)
+    vk_h_w32(copy_region, 44, width)
+    vk_h_w32(copy_region, 48, height)
+    vk_h_w32(copy_region, 52, 1)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_cmd_end_rp), cmd)
+        @call_ptr(@pfrombits(d.s_cmd_copy_image_buffer), cmd, image, 6, readback.0, 1, copy_region)
+        rc = @call_ptr(@pfrombits(d.s_end_cmd), cmd)
+    var fci = vk_h_zero(24)
+    vk_h_w32(fci, 0, 8)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_fence), d.device, fci, 0, out)
+    var fence = vk_h_r64(out, 0)
+    var si = vk_h_zero(72)
+    vk_h_w32(si, 0, 4)
+    vk_h_w32(si, 40, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(si, 48, @pbits(cmd_arr))
+        rc = @call_ptr(@pfrombits(d.s_queue_submit), d.queue, 1, si, fence)
+    if rc != 0:
+        d.last_error = ERR_SUBMIT_FAILED
+        return empty
+    d.fence_serial = d.fence_serial + 1
+    var fence_arr = vk_h_zero(8)
+    vk_h_w64(fence_arr, 0, fence)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_wait_fences), d.device, 1, fence_arr, 1, 0 - 1)
+    if rc != 0:
+        d.last_error = ERR_DEVICE_LOST
+        return empty
+    var mapped = vk_h_zero(8)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_map_mem), d.device, readback.1, 0, buf_size, 0, mapped)
+    var pixels = make_array(width * height, 0)
+    if rc == 0:
+        var base = vk_h_r64(mapped, 0)
+        var pi = 0
+        while pi < width * height:
+            [unlock-memory-partial]:
+                pixels[pi] = @load_u32(@pfrombits(base + 4 * pi))
+            pi = pi + 1
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(d.s_unmap_mem), d.device, readback.1)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_destroy_fence), d.device, fence, 0)
+        @call_ptr(@pfrombits(d.s_destroy_cmd_pool), d.device, pool, 0)
+        @call_ptr(@pfrombits(s_destroy_pipeline), d.device, quad_pipeline, 0)
+        @call_ptr(@pfrombits(s_destroy_pipeline), d.device, glyph_pipeline, 0)
+        @call_ptr(@pfrombits(s_destroy_layout), d.device, quad_layout, 0)
+        @call_ptr(@pfrombits(s_destroy_layout), d.device, glyph_layout, 0)
+        @call_ptr(@pfrombits(s_destroy_pool), d.device, desc_pool, 0)
+        @call_ptr(@pfrombits(s_destroy_dsl), d.device, dsl, 0)
+        @call_ptr(@pfrombits(s_destroy_sampler), d.device, sampler, 0)
+        @call_ptr(@pfrombits(s_destroy_shader), d.device, quad_vert, 0)
+        @call_ptr(@pfrombits(s_destroy_shader), d.device, quad_frag, 0)
+        @call_ptr(@pfrombits(s_destroy_shader), d.device, glyph_vert, 0)
+        @call_ptr(@pfrombits(s_destroy_shader), d.device, glyph_frag, 0)
+        @call_ptr(@pfrombits(d.s_destroy_buffer), d.device, staging.0, 0)
+        @call_ptr(@pfrombits(d.s_free_mem), d.device, staging.1, 0)
+        @call_ptr(@pfrombits(d.s_destroy_buffer), d.device, glyph_vb.0, 0)
+        @call_ptr(@pfrombits(d.s_free_mem), d.device, glyph_vb.1, 0)
+        @call_ptr(@pfrombits(d.s_destroy_buffer), d.device, quad_vb.0, 0)
+        @call_ptr(@pfrombits(d.s_free_mem), d.device, quad_vb.1, 0)
+        @call_ptr(@pfrombits(d.s_destroy_buffer), d.device, readback.0, 0)
+        @call_ptr(@pfrombits(d.s_free_mem), d.device, readback.1, 0)
+        @call_ptr(@pfrombits(d.s_destroy_image_view), d.device, atlas_view, 0)
+        @call_ptr(@pfrombits(d.s_destroy_image), d.device, atlas_image, 0)
+        @call_ptr(@pfrombits(d.s_free_mem), d.device, atlas_mem, 0)
+        @call_ptr(@pfrombits(d.s_destroy_framebuffer), d.device, fbuf, 0)
+        @call_ptr(@pfrombits(d.s_destroy_render_pass), d.device, rpass, 0)
+        @call_ptr(@pfrombits(d.s_destroy_image_view), d.device, view, 0)
+        @call_ptr(@pfrombits(d.s_destroy_image), d.device, image, 0)
+        @call_ptr(@pfrombits(d.s_free_mem), d.device, img_mem, 0)
+    d.last_error = ERR_NONE
+    return pixels

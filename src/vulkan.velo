@@ -1,0 +1,672 @@
+// velo-gpu Vulkan backend: a real device behind the same
+// contract surface as the sim. Loaded with @dlopen/@dlsym at runtime,
+// so this package never links Vulkan and the compiler is untouched.
+// No Vulkan headers, no C shim: struct layouts are written out by
+// hand (x86_64/aarch64 LP64 layouts are identical for these structs)
+// and every call goes through @call_ptr inside [unlock-memory-partial].
+//
+// Proven headless on Mesa Lavapipe (CPU Vulkan) in the VM; the same
+// code path addresses a real GPU where the loader finds one.
+// Written from the Vulkan API contract.
+
+import "gpu.velo"
+
+// ---- symbol table (resolved once, cached in the device struct) ----
+struct VkGpu:
+    lib: Int
+    s_create_instance: Int
+    s_destroy_instance: Int
+    s_enum_phys: Int
+    s_phys_props: Int
+    s_queue_families: Int
+    s_create_device: Int
+    s_destroy_device: Int
+    s_get_queue: Int
+    s_create_image: Int
+    s_destroy_image: Int
+    s_image_mem_req: Int
+    s_alloc_mem: Int
+    s_free_mem: Int
+    s_bind_image_mem: Int
+    s_phys_mem_props: Int
+    s_create_image_view: Int
+    s_destroy_image_view: Int
+    s_create_render_pass: Int
+    s_destroy_render_pass: Int
+    s_create_framebuffer: Int
+    s_destroy_framebuffer: Int
+    s_create_cmd_pool: Int
+    s_destroy_cmd_pool: Int
+    s_alloc_cmd_bufs: Int
+    s_begin_cmd: Int
+    s_end_cmd: Int
+    s_cmd_begin_rp: Int
+    s_cmd_end_rp: Int
+    s_cmd_copy_image_buffer: Int
+    s_create_buffer: Int
+    s_destroy_buffer: Int
+    s_buffer_mem_req: Int
+    s_bind_buffer_mem: Int
+    s_create_fence: Int
+    s_destroy_fence: Int
+    s_queue_submit: Int
+    s_wait_fences: Int
+    s_map_mem: Int
+    s_unmap_mem: Int
+    s_device_wait_idle: Int
+    instance: Int
+    phys: Int
+    device: Int
+    queue: Int
+    queue_family: Int
+    device_name: Str
+    api_major: Int
+    api_minor: Int
+    last_error: Int
+    fence_serial: Int
+    surface: Int
+    s_destroy_surface: Int
+
+dfn _vk_zero(n: Int) -> Ptr:
+    var p = @alloc(n)
+    [unlock-memory-partial]:
+        @memset(p, 0, n)
+    return p
+
+dfn _w32(p: Ptr, off: Int, v: Int) -> Unit:
+    [unlock-memory-partial]:
+        @store_u32(@pfrombits(@pbits(p) + off), v)
+
+dfn _w64(p: Ptr, off: Int, v: Int) -> Unit:
+    [unlock-memory-partial]:
+        @store_u64(@pfrombits(@pbits(p) + off), v)
+
+dfn _wf32(p: Ptr, off: Int, v: Float) -> Unit:
+    [unlock-memory-partial]:
+        @store_f32(@pfrombits(@pbits(p) + off), v)
+
+dfn _r32(p: Ptr, off: Int) -> Int:
+    var v = 0
+    [unlock-memory-partial]:
+        v = @load_u32(@pfrombits(@pbits(p) + off))
+    return v
+
+dfn _r64(p: Ptr, off: Int) -> Int:
+    var v = 0
+    [unlock-memory-partial]:
+        v = @load_u64(@pfrombits(@pbits(p) + off))
+    return v
+
+dfn _call1(sym: Int, a: Int) -> Int:
+    var rc = 0
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(sym), a)
+    return rc
+
+dfn _sym(lib: Ptr, name: Str) -> Int:
+    var p = @dlsym(lib, name)
+    var bits = 0
+    [unlock-memory-partial]:
+        bits = @pbits(p)
+    return bits
+
+dfn _cstr_at(p: Ptr, off: Int, maxn: Int) -> Str:
+    var arr = make_array(0, 0)
+    var i = 0
+    [unlock-memory-partial]:
+        var base = @pbits(p) + off
+        while i < maxn:
+            var c = @load_u8(@pfrombits(base + i))
+            if c == 0:
+                i = maxn
+            else:
+                push(arr, c)
+                i = i + 1
+    return str_from_bytes(arr)
+
+
+dfn _cstr_buf(s: Str) -> Ptr:
+    var buf = _vk_zero(len(s) + 1)
+    var i = 0
+    while i < len(s):
+        [unlock-memory-partial]:
+            @store_u8(@pfrombits(@pbits(buf) + i), s[i])
+        i = i + 1
+    return buf
+
+dfn _str_ptrs(names: [Str]) -> Ptr:
+    var arr = _vk_zero(8 * len(names) + 8)
+    var i = 0
+    while i < len(names):
+        var buf = _cstr_buf(names[i])
+        [unlock-memory-partial]:
+            _w64(arr, 8 * i, @pbits(buf))
+        i = i + 1
+    return arr
+
+// vk_open loads libvulkan, creates an instance, picks the first
+// physical device with a graphics queue, and creates a logical
+// device. On failure last_error is set and device == 0 (fail-closed,
+// never a panic on the contract surface).
+// An empty device value (device == 0) for fail-closed returns.
+dfn vk_empty() -> VkGpu:
+    return VkGpu(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 - 1, "", 0, 0, ERR_NO_DEVICE, 0, 0, 0)
+
+dfn vk_open() -> VkGpu:
+    return _vk_open_impl(make_array(0, ""), make_array(0, ""), 0, 0, 0)
+
+// vk_open_xlib is vk_open plus VK_KHR_surface + VK_KHR_xlib_surface
+// on the instance, a surface for (display, window), a present-capable
+// graphics queue, and VK_KHR_swapchain on the device. The swapchain
+// itself lives in vulkan_swapchain.velo.
+dfn vk_open_xlib(display: Int, window: Int) -> VkGpu:
+    return _vk_open_impl(["VK_KHR_surface", "VK_KHR_xlib_surface"], ["VK_KHR_swapchain"], display, window, 1)
+
+// vk_open_wayland is the same shape for a Wayland (wl_display,
+// wl_surface) pair through VK_KHR_wayland_surface.
+dfn vk_open_wayland(display: Int, surface: Int) -> VkGpu:
+    return _vk_open_impl(["VK_KHR_surface", "VK_KHR_wayland_surface"], ["VK_KHR_swapchain"], display, surface, 2)
+
+// surface_kind: 0 = none, 1 = Xlib (display, window),
+// 2 = Wayland (wl_display, wl_surface)
+dfn _vk_open_impl(inst_exts: [Str], dev_exts: [Str], display: Int, window: Int, surface_kind: Int) -> VkGpu:
+    var d = VkGpu(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 - 1, "", 0, 0, ERR_NONE, 0, 0, 0)
+    var lib = @dlopen("libvulkan.so.1")
+    [unlock-memory-partial]:
+        d.lib = @pbits(lib)
+    if d.lib == 0:
+        d.last_error = ERR_NO_DEVICE
+        return d
+    d.s_create_instance = _sym(lib, "vkCreateInstance")
+    d.s_destroy_instance = _sym(lib, "vkDestroyInstance")
+    d.s_enum_phys = _sym(lib, "vkEnumeratePhysicalDevices")
+    d.s_phys_props = _sym(lib, "vkGetPhysicalDeviceProperties")
+    d.s_queue_families = _sym(lib, "vkGetPhysicalDeviceQueueFamilyProperties")
+    d.s_create_device = _sym(lib, "vkCreateDevice")
+    d.s_destroy_device = _sym(lib, "vkDestroyDevice")
+    d.s_get_queue = _sym(lib, "vkGetDeviceQueue")
+    d.s_create_image = _sym(lib, "vkCreateImage")
+    d.s_destroy_image = _sym(lib, "vkDestroyImage")
+    d.s_image_mem_req = _sym(lib, "vkGetImageMemoryRequirements")
+    d.s_alloc_mem = _sym(lib, "vkAllocateMemory")
+    d.s_free_mem = _sym(lib, "vkFreeMemory")
+    d.s_bind_image_mem = _sym(lib, "vkBindImageMemory")
+    d.s_phys_mem_props = _sym(lib, "vkGetPhysicalDeviceMemoryProperties")
+    d.s_create_image_view = _sym(lib, "vkCreateImageView")
+    d.s_destroy_image_view = _sym(lib, "vkDestroyImageView")
+    d.s_create_render_pass = _sym(lib, "vkCreateRenderPass")
+    d.s_destroy_render_pass = _sym(lib, "vkDestroyRenderPass")
+    d.s_create_framebuffer = _sym(lib, "vkCreateFramebuffer")
+    d.s_destroy_framebuffer = _sym(lib, "vkDestroyFramebuffer")
+    d.s_create_cmd_pool = _sym(lib, "vkCreateCommandPool")
+    d.s_destroy_cmd_pool = _sym(lib, "vkDestroyCommandPool")
+    d.s_alloc_cmd_bufs = _sym(lib, "vkAllocateCommandBuffers")
+    d.s_begin_cmd = _sym(lib, "vkBeginCommandBuffer")
+    d.s_end_cmd = _sym(lib, "vkEndCommandBuffer")
+    d.s_cmd_begin_rp = _sym(lib, "vkCmdBeginRenderPass")
+    d.s_cmd_end_rp = _sym(lib, "vkCmdEndRenderPass")
+    d.s_cmd_copy_image_buffer = _sym(lib, "vkCmdCopyImageToBuffer")
+    d.s_create_buffer = _sym(lib, "vkCreateBuffer")
+    d.s_destroy_buffer = _sym(lib, "vkDestroyBuffer")
+    d.s_buffer_mem_req = _sym(lib, "vkGetBufferMemoryRequirements")
+    d.s_bind_buffer_mem = _sym(lib, "vkBindBufferMemory")
+    d.s_create_fence = _sym(lib, "vkCreateFence")
+    d.s_destroy_fence = _sym(lib, "vkDestroyFence")
+    d.s_queue_submit = _sym(lib, "vkQueueSubmit")
+    d.s_wait_fences = _sym(lib, "vkWaitForFences")
+    d.s_map_mem = _sym(lib, "vkMapMemory")
+    d.s_unmap_mem = _sym(lib, "vkUnmapMemory")
+    d.s_device_wait_idle = _sym(lib, "vkDeviceWaitIdle")
+    if d.s_create_instance == 0 or d.s_create_device == 0 or d.s_queue_submit == 0:
+        d.last_error = ERR_NO_DEVICE
+        return d
+    // VkApplicationInfo (48B) + VkInstanceCreateInfo (64B)
+    var app = _vk_zero(48)
+    _w32(app, 0, 0)
+    _w32(app, 44, 4194304)
+    var ici = _vk_zero(64)
+    _w32(ici, 0, 1)
+    [unlock-memory-partial]:
+        _w64(ici, 24, @pbits(app))
+    if len(inst_exts) > 0:
+        var inst_ext_ptrs = _str_ptrs(inst_exts)
+        _w32(ici, 48, len(inst_exts))
+        [unlock-memory-partial]:
+            _w64(ici, 56, @pbits(inst_ext_ptrs))
+    var out = _vk_zero(8)
+    var rc = 0
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_instance), ici, 0, out)
+    if rc != 0:
+        d.last_error = ERR_NO_DEVICE
+        return d
+    d.instance = _r64(out, 0)
+    var s_surface_support = 0
+    if display != 0 and surface_kind != 0:
+        var s_create_surface = _sym(lib, "vkCreateXlibSurfaceKHR")
+        var surface_stype = 1000004000
+        if surface_kind == 2:
+            s_create_surface = _sym(lib, "vkCreateWaylandSurfaceKHR")
+            surface_stype = 1000006000
+        d.s_destroy_surface = _sym(lib, "vkDestroySurfaceKHR")
+        s_surface_support = _sym(lib, "vkGetPhysicalDeviceSurfaceSupportKHR")
+        if s_create_surface == 0 or d.s_destroy_surface == 0 or s_surface_support == 0:
+            d.last_error = ERR_NO_DEVICE
+            return d
+        var sci = _vk_zero(40)
+        _w32(sci, 0, surface_stype)
+        _w64(sci, 24, display)
+        _w64(sci, 32, window)
+        [unlock-memory-partial]:
+            rc = @call_ptr(@pfrombits(s_create_surface), d.instance, sci, 0, out)
+        if rc != 0:
+            d.last_error = ERR_NO_DEVICE
+            return d
+        d.surface = _r64(out, 0)
+    // enumerate physical devices
+    var count_p = _vk_zero(4)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_enum_phys), d.instance, count_p, 0)
+    var nphys = _r32(count_p, 0)
+    if rc != 0 or nphys <= 0:
+        d.last_error = ERR_NO_DEVICE
+        return d
+    var phys_arr = _vk_zero(8 * nphys)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_enum_phys), d.instance, count_p, phys_arr)
+    if rc != 0:
+        d.last_error = ERR_NO_DEVICE
+        return d
+    // pick first device with a graphics queue family
+    var pi = 0
+    while pi < nphys and d.queue_family < 0:
+        var phys = _r64(phys_arr, 8 * pi)
+        var qcount_p = _vk_zero(4)
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(d.s_queue_families), phys, qcount_p, 0)
+        var nq = _r32(qcount_p, 0)
+        var qprops = _vk_zero(24 * nq)
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(d.s_queue_families), phys, qcount_p, qprops)
+        var qi = 0
+        while qi < nq and d.queue_family < 0:
+            var flags = _r32(qprops, 24 * qi)
+            var qcount = _r32(qprops, 24 * qi + 4)
+            if (flags & 1) != 0 and qcount > 0:
+                var present_ok = true
+                if d.surface != 0:
+                    var sup = _vk_zero(4)
+                    [unlock-memory-partial]:
+                        @call_ptr(@pfrombits(s_surface_support), phys, qi, d.surface, sup)
+                    present_ok = _r32(sup, 0) != 0
+                if present_ok:
+                    d.phys = phys
+                    d.queue_family = qi
+            qi = qi + 1
+        pi = pi + 1
+    if d.queue_family < 0:
+        d.last_error = ERR_NO_DEVICE
+        return d
+    // device name + api version from VkPhysicalDeviceProperties
+    var props = _vk_zero(1024)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_phys_props), d.phys, props)
+    var api = _r32(props, 0)
+    d.api_major = (api >> 22) & 127
+    d.api_minor = (api >> 12) & 1023
+    d.device_name = _cstr_at(props, 20, 256)
+    // VkDeviceQueueCreateInfo (40B) + VkDeviceCreateInfo (72B)
+    var prio = _vk_zero(4)
+    _wf32(prio, 0, 1.0)
+    var qci = _vk_zero(40)
+    _w32(qci, 0, 2)
+    _w32(qci, 20, d.queue_family)
+    _w32(qci, 24, 1)
+    [unlock-memory-partial]:
+        _w64(qci, 32, @pbits(prio))
+    var dci = _vk_zero(72)
+    _w32(dci, 0, 3)
+    _w32(dci, 20, 1)
+    [unlock-memory-partial]:
+        _w64(dci, 24, @pbits(qci))
+    if len(dev_exts) > 0:
+        var dev_ext_ptrs = _str_ptrs(dev_exts)
+        _w32(dci, 48, len(dev_exts))
+        [unlock-memory-partial]:
+            _w64(dci, 56, @pbits(dev_ext_ptrs))
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_device), d.phys, dci, 0, out)
+    if rc != 0:
+        d.last_error = ERR_NO_DEVICE
+        return d
+    d.device = _r64(out, 0)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_get_queue), d.device, d.queue_family, 0, out)
+    d.queue = _r64(out, 0)
+    d.last_error = ERR_NONE
+    return d
+
+dfn vk_close(d: VkGpu) -> Unit:
+    if d.device != 0:
+        _call1(d.s_device_wait_idle, d.device)
+        var rc = 0
+        [unlock-memory-partial]:
+            rc = @call_ptr(@pfrombits(d.s_destroy_device), d.device, 0)
+        d.device = 0
+    if d.surface != 0 and d.s_destroy_surface != 0:
+        var rcs = 0
+        [unlock-memory-partial]:
+            rcs = @call_ptr(@pfrombits(d.s_destroy_surface), d.instance, d.surface, 0)
+        d.surface = 0
+    if d.instance != 0:
+        var rc2 = 0
+        [unlock-memory-partial]:
+            rc2 = @call_ptr(@pfrombits(d.s_destroy_instance), d.instance, 0)
+        d.instance = 0
+
+// find a memory type index satisfying type_bits and property flags
+dfn _vk_mem_type(d: VkGpu, type_bits: Int, want_flags: Int) -> Int:
+    var mp = _vk_zero(1024)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_phys_mem_props), d.phys, mp)
+    var n = _r32(mp, 0)
+    var i = 0
+    while i < n:
+        if (type_bits & (1 << i)) != 0:
+            var flags = _r32(mp, 4 + 8 * i)
+            if (flags & want_flags) == want_flags:
+                return i
+        i = i + 1
+    return 0 - 1
+
+dfn _vk_alloc(d: VkGpu, size: Int, type_index: Int) -> Int:
+    var mai = _vk_zero(32)
+    _w32(mai, 0, 5)
+    _w64(mai, 16, size)
+    _w32(mai, 24, type_index)
+    var out = _vk_zero(8)
+    var rc = 0
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_alloc_mem), d.device, mai, 0, out)
+    if rc != 0:
+        d.last_error = ERR_OUT_OF_MEMORY
+        return 0
+    return _r64(out, 0)
+
+// vk_clear_readback renders one offscreen frame: a render pass whose
+// load-op clears the target to (r,g,b), then copies the image into a
+// host-visible buffer and returns the center pixel packed RGBA
+// (r | g<<8 | b<<16 | a<<24), or -1 with last_error set. This is the
+// smallest honest end-to-end proof of the real backend: image,
+// memory, view, render pass, framebuffer, command buffer, fence,
+// submit, wait, copy, map — no sim anywhere.
+dfn vk_clear_readback(d: VkGpu, width: Int, height: Int, r: Float, g: Float, b: Float) -> Int:
+    if d.device == 0:
+        d.last_error = ERR_NO_DEVICE
+        return 0 - 1
+    var desc = TextureDesc(width, height, FMT_RGBA8_UNORM, 1, 1, TEX_RENDER | TEX_COPY_SRC)
+    var ve = gpu_validate_texture(desc)
+    if ve != ERR_NONE:
+        d.last_error = ve
+        return 0 - 1
+    var out = _vk_zero(8)
+    var rc = 0
+    // image: RGBA8, color attachment + transfer src
+    var ici = _vk_zero(88)
+    _w32(ici, 0, 14)
+    _w32(ici, 20, 1)
+    _w32(ici, 24, 37)
+    _w32(ici, 28, width)
+    _w32(ici, 32, height)
+    _w32(ici, 36, 1)
+    _w32(ici, 40, 1)
+    _w32(ici, 44, 1)
+    _w32(ici, 48, 1)
+    _w32(ici, 52, 0)
+    _w32(ici, 56, 17)
+    _w32(ici, 60, 0)
+    _w32(ici, 80, 0)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_image), d.device, ici, 0, out)
+    if rc != 0:
+        d.last_error = ERR_OUT_OF_MEMORY
+        return 0 - 1
+    var image = _r64(out, 0)
+    var req = _vk_zero(24)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_image_mem_req), d.device, image, req)
+    var img_size = _r64(req, 0)
+    var img_bits = _r32(req, 16)
+    var img_type = _vk_mem_type(d, img_bits, 1)
+    if img_type < 0:
+        img_type = _vk_mem_type(d, img_bits, 0)
+    var img_mem = _vk_alloc(d, img_size, img_type)
+    if img_mem == 0:
+        return 0 - 1
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_bind_image_mem), d.device, image, img_mem, 0)
+    // image view
+    var ivci = _vk_zero(80)
+    _w32(ivci, 0, 15)
+    _w64(ivci, 24, image)
+    _w32(ivci, 32, 1)
+    _w32(ivci, 36, 37)
+    _w32(ivci, 56, 1)
+    _w32(ivci, 60, 0)
+    _w32(ivci, 64, 1)
+    _w32(ivci, 68, 0)
+    _w32(ivci, 72, 1)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_image_view), d.device, ivci, 0, out)
+    var view = _r64(out, 0)
+    // render pass: one attachment, clear on load, final layout
+    // transfer-src so the copy below is legal in the same buffer
+    var att = _vk_zero(36)
+    _w32(att, 4, 37)
+    _w32(att, 8, 1)
+    _w32(att, 12, 1)
+    _w32(att, 16, 0)
+    _w32(att, 20, 2)
+    _w32(att, 24, 1)
+    _w32(att, 28, 0)
+    _w32(att, 32, 6)
+    var ref = _vk_zero(8)
+    _w32(ref, 0, 0)
+    _w32(ref, 4, 2)
+    var sub = _vk_zero(72)
+    _w32(sub, 4, 0)
+    _w32(sub, 24, 1)
+    [unlock-memory-partial]:
+        _w64(sub, 32, @pbits(ref))
+    var dep = _vk_zero(28)
+    _w32(dep, 0, 0)
+    _w32(dep, 4, 0 - 1)
+    _w32(dep, 8, 1024)
+    _w32(dep, 12, 4096)
+    _w32(dep, 16, 256)
+    _w32(dep, 20, 2048)
+    var rpci = _vk_zero(64)
+    _w32(rpci, 0, 38)
+    _w32(rpci, 20, 1)
+    [unlock-memory-partial]:
+        _w64(rpci, 24, @pbits(att))
+    _w32(rpci, 32, 1)
+    [unlock-memory-partial]:
+        _w64(rpci, 40, @pbits(sub))
+    _w32(rpci, 48, 1)
+    [unlock-memory-partial]:
+        _w64(rpci, 56, @pbits(dep))
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_render_pass), d.device, rpci, 0, out)
+    var rpass = _r64(out, 0)
+    // framebuffer
+    var att_arr = _vk_zero(8)
+    _w64(att_arr, 0, view)
+    var fbci = _vk_zero(64)
+    _w32(fbci, 0, 37)
+    _w64(fbci, 24, rpass)
+    _w32(fbci, 32, 1)
+    [unlock-memory-partial]:
+        _w64(fbci, 40, @pbits(att_arr))
+    _w32(fbci, 48, width)
+    _w32(fbci, 52, height)
+    _w32(fbci, 56, 1)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_framebuffer), d.device, fbci, 0, out)
+    var fbuf = _r64(out, 0)
+    // readback buffer, host visible + coherent
+    var buf_size = width * height * 4
+    var bci = _vk_zero(56)
+    _w32(bci, 0, 12)
+    _w64(bci, 24, buf_size)
+    _w32(bci, 32, 2)
+    _w32(bci, 36, 0)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_buffer), d.device, bci, 0, out)
+    var buffer = _r64(out, 0)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_buffer_mem_req), d.device, buffer, req)
+    var buf_req_size = _r64(req, 0)
+    var buf_bits = _r32(req, 16)
+    var buf_type = _vk_mem_type(d, buf_bits, 6)
+    if buf_type < 0:
+        d.last_error = ERR_OUT_OF_MEMORY
+        return 0 - 1
+    var buf_mem = _vk_alloc(d, buf_req_size, buf_type)
+    if buf_mem == 0:
+        return 0 - 1
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_bind_buffer_mem), d.device, buffer, buf_mem, 0)
+    // command pool + buffer
+    var cpci = _vk_zero(24)
+    _w32(cpci, 0, 39)
+    _w32(cpci, 16, 2)
+    _w32(cpci, 20, d.queue_family)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_cmd_pool), d.device, cpci, 0, out)
+    var pool = _r64(out, 0)
+    var cbai = _vk_zero(32)
+    _w32(cbai, 0, 40)
+    _w64(cbai, 16, pool)
+    _w32(cbai, 24, 0)
+    _w32(cbai, 28, 1)
+    var cmd_arr = _vk_zero(8)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_alloc_cmd_bufs), d.device, cbai, cmd_arr)
+    var cmd = _r64(cmd_arr, 0)
+    var cbbi = _vk_zero(32)
+    _w32(cbbi, 0, 42)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_begin_cmd), cmd, cbbi)
+    var clear = _vk_zero(16)
+    _wf32(clear, 0, r)
+    _wf32(clear, 4, g)
+    _wf32(clear, 8, b)
+    _wf32(clear, 12, 1.0)
+    var rpbi = _vk_zero(64)
+    _w32(rpbi, 0, 43)
+    _w64(rpbi, 16, rpass)
+    _w64(rpbi, 24, fbuf)
+    _w32(rpbi, 32, 0)
+    _w32(rpbi, 36, 0)
+    _w32(rpbi, 40, width)
+    _w32(rpbi, 44, height)
+    _w32(rpbi, 48, 1)
+    [unlock-memory-partial]:
+        _w64(rpbi, 56, @pbits(clear))
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_cmd_begin_rp), cmd, rpbi, 0)
+        @call_ptr(@pfrombits(d.s_cmd_end_rp), cmd)
+    var copy_region = _vk_zero(56)
+    _w64(copy_region, 0, 0)
+    _w32(copy_region, 8, 0)
+    _w32(copy_region, 12, 0)
+    _w32(copy_region, 16, 1)
+    _w32(copy_region, 20, 0)
+    _w32(copy_region, 24, 0)
+    _w32(copy_region, 28, 1)
+    _w32(copy_region, 44, width)
+    _w32(copy_region, 48, height)
+    _w32(copy_region, 52, 1)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_cmd_copy_image_buffer), cmd, image, 6, buffer, 1, copy_region)
+        rc = @call_ptr(@pfrombits(d.s_end_cmd), cmd)
+    // fence + submit + wait (exact fence, like the sim contract)
+    var fci = _vk_zero(24)
+    _w32(fci, 0, 8)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_fence), d.device, fci, 0, out)
+    var fence = _r64(out, 0)
+    var si = _vk_zero(72)
+    _w32(si, 0, 4)
+    _w32(si, 40, 1)
+    [unlock-memory-partial]:
+        _w64(si, 48, @pbits(cmd_arr))
+        rc = @call_ptr(@pfrombits(d.s_queue_submit), d.queue, 1, si, fence)
+    if rc != 0:
+        d.last_error = ERR_SUBMIT_FAILED
+        return 0 - 1
+    d.fence_serial = d.fence_serial + 1
+    var fence_arr = _vk_zero(8)
+    _w64(fence_arr, 0, fence)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_wait_fences), d.device, 1, fence_arr, 1, 0 - 1)
+    if rc != 0:
+        d.last_error = ERR_DEVICE_LOST
+        return 0 - 1
+    // map + read center pixel
+    var mapped = _vk_zero(8)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_map_mem), d.device, buf_mem, 0, buf_size, 0, mapped)
+    var pixel = 0 - 1
+    if rc == 0:
+        var base = _r64(mapped, 0)
+        var center = ((height / 2) * width + width / 2) * 4
+        [unlock-memory-partial]:
+            pixel = @load_u32(@pfrombits(base + center))
+            @call_ptr(@pfrombits(d.s_unmap_mem), d.device, buf_mem)
+    // teardown in reverse order
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_destroy_fence), d.device, fence, 0)
+        @call_ptr(@pfrombits(d.s_destroy_cmd_pool), d.device, pool, 0)
+        @call_ptr(@pfrombits(d.s_destroy_buffer), d.device, buffer, 0)
+        @call_ptr(@pfrombits(d.s_free_mem), d.device, buf_mem, 0)
+        @call_ptr(@pfrombits(d.s_destroy_framebuffer), d.device, fbuf, 0)
+        @call_ptr(@pfrombits(d.s_destroy_render_pass), d.device, rpass, 0)
+        @call_ptr(@pfrombits(d.s_destroy_image_view), d.device, view, 0)
+        @call_ptr(@pfrombits(d.s_destroy_image), d.device, image, 0)
+        @call_ptr(@pfrombits(d.s_free_mem), d.device, img_mem, 0)
+    d.last_error = ERR_NONE
+    return pixel
+
+// Public helper surface for sibling backend modules in this package
+// (underscore names stay module-private in Velocodex).
+dfn vk_h_zero(n: Int) -> Ptr:
+    return _vk_zero(n)
+
+dfn vk_h_w32(p: Ptr, off: Int, v: Int) -> Unit:
+    _w32(p, off, v)
+
+dfn vk_h_w64(p: Ptr, off: Int, v: Int) -> Unit:
+    _w64(p, off, v)
+
+dfn vk_h_wf32(p: Ptr, off: Int, v: Float) -> Unit:
+    _wf32(p, off, v)
+
+dfn vk_h_r32(p: Ptr, off: Int) -> Int:
+    return _r32(p, off)
+
+dfn vk_h_r64(p: Ptr, off: Int) -> Int:
+    return _r64(p, off)
+
+dfn vk_h_sym(lib_bits: Int, name: Str) -> Int:
+    var bits = 0
+    [unlock-memory-partial]:
+        bits = _sym(@pfrombits(lib_bits), name)
+    return bits
+
+dfn vk_h_mem_type(d: VkGpu, type_bits: Int, want_flags: Int) -> Int:
+    return _vk_mem_type(d, type_bits, want_flags)
+
+dfn vk_h_alloc(d: VkGpu, size: Int, type_index: Int) -> Int:
+    return _vk_alloc(d, size, type_index)

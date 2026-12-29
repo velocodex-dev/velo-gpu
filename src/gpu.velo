@@ -1,0 +1,484 @@
+// velo-gpu: pure Velocodex GPU contract core.
+//
+// Design: descriptor validation fail-closed before any device is
+// touched, generational handles, an encoder/pass state machine, exact
+// fences, and an in-memory sim backend as the first implementation.
+//
+// This module has zero FFI and zero compiler intrinsics beyond the
+// prelude, so it runs on every Velocodex target including wasm32.
+// Real backends live in this package behind the same surface,
+// never in the compiler.
+
+// ---- errors (returned, never panicked, on the contract surface) ----
+const ERR_NONE = 0
+const ERR_NO_DEVICE = 1
+const ERR_DEVICE_LOST = 2
+const ERR_OUT_OF_MEMORY = 3
+const ERR_INVALID_DESC = 4
+const ERR_INVALID_USAGE = 5
+const ERR_OUT_OF_BOUNDS = 6
+const ERR_UNALIGNED = 7
+const ERR_INVALID_SHADER = 8
+const ERR_INVALID_PIPELINE = 9
+const ERR_INVALID_HANDLE = 10
+const ERR_ENCODER_FAILED = 11
+const ERR_SUBMIT_FAILED = 12
+
+dfn gpu_err_name(e: Int) -> Str:
+    if e == ERR_NONE:
+        return "None"
+    if e == ERR_NO_DEVICE:
+        return "NoDevice"
+    if e == ERR_DEVICE_LOST:
+        return "DeviceLost"
+    if e == ERR_OUT_OF_MEMORY:
+        return "OutOfMemory"
+    if e == ERR_INVALID_DESC:
+        return "InvalidDesc"
+    if e == ERR_INVALID_USAGE:
+        return "InvalidUsage"
+    if e == ERR_OUT_OF_BOUNDS:
+        return "OutOfBounds"
+    if e == ERR_UNALIGNED:
+        return "Unaligned"
+    if e == ERR_INVALID_SHADER:
+        return "InvalidShader"
+    if e == ERR_INVALID_PIPELINE:
+        return "InvalidPipeline"
+    if e == ERR_INVALID_HANDLE:
+        return "InvalidHandle"
+    if e == ERR_ENCODER_FAILED:
+        return "EncoderFailed"
+    if e == ERR_SUBMIT_FAILED:
+        return "SubmitFailed"
+    return "Unknown"
+
+// ---- usage bitmasks (WebGPU-style) ----
+const BUF_VERTEX = 1
+const BUF_INDEX = 2
+const BUF_UNIFORM = 4
+const BUF_STORAGE = 8
+const BUF_COPY_SRC = 16
+const BUF_COPY_DST = 32
+const BUF_MAP_READ = 64
+const BUF_MAP_WRITE = 128
+const BUF_INDIRECT = 256
+const BUF_ALL = 511
+
+const TEX_SAMPLED = 1
+const TEX_STORAGE = 2
+const TEX_RENDER = 4
+const TEX_COPY_SRC = 8
+const TEX_COPY_DST = 16
+const TEX_ALL = 31
+
+// memory hints
+const MEM_DEVICE = 0
+const MEM_HOST_VISIBLE = 1
+const MEM_READBACK = 2
+
+// texture formats (sRGB and unorm are distinct on purpose)
+const FMT_RGBA8_UNORM = 0
+const FMT_RGBA8_SRGB = 1
+const FMT_BGRA8_UNORM = 2
+const FMT_BGRA8_SRGB = 3
+const FMT_DEPTH24 = 4
+const FMT_R32_FLOAT = 5
+const FMT_COUNT = 6
+
+dfn fmt_bytes_per_pixel(fmt: Int) -> Int:
+    if fmt == FMT_DEPTH24:
+        return 4
+    if fmt >= 0 and fmt < FMT_COUNT:
+        return 4
+    return 0
+
+// ---- layout helpers (checked, fail-closed with -1) ----
+dfn gpu_align_up(v: Int, a: Int) -> Int:
+    if v < 0 or a <= 0:
+        return 0 - 1
+    if (a & (a - 1)) != 0:
+        return 0 - 1
+    return (v + a - 1) & (0 - a)
+
+dfn gpu_is_aligned(v: Int, a: Int) -> Bool:
+    if a <= 0 or (a & (a - 1)) != 0:
+        return false
+    return (v & (a - 1)) == 0
+
+// Texture row pitch: WebGPU requires 256-byte row alignment on copies.
+dfn gpu_row_pitch(width: Int, fmt: Int) -> Int:
+    var bpp = fmt_bytes_per_pixel(fmt)
+    if width <= 0 or bpp == 0:
+        return 0 - 1
+    return gpu_align_up(width * bpp, 256)
+
+dfn gpu_copy_pitch(width: Int, fmt: Int) -> Int:
+    var bpp = fmt_bytes_per_pixel(fmt)
+    if width <= 0 or bpp == 0:
+        return 0 - 1
+    return gpu_align_up(width * bpp, 4)
+
+// ---- descriptor validation (before any device exists) ----
+dfn gpu_validate_buffer(size: Int, usage: Int, memory: Int) -> Int:
+    if size <= 0:
+        return ERR_INVALID_DESC
+    if usage == 0 or (usage & (0 - 1 - BUF_ALL)) != 0:
+        return ERR_INVALID_USAGE
+    if memory < MEM_DEVICE or memory > MEM_READBACK:
+        return ERR_INVALID_DESC
+    if (usage & BUF_MAP_READ) != 0 and (usage & BUF_MAP_WRITE) != 0:
+        return ERR_INVALID_USAGE
+    if (usage & BUF_MAP_READ) != 0 and memory == MEM_DEVICE:
+        return ERR_INVALID_USAGE
+    if (usage & BUF_UNIFORM) != 0 and not gpu_is_aligned(size, 16):
+        return ERR_UNALIGNED
+    return ERR_NONE
+
+struct TextureDesc:
+    width: Int
+    height: Int
+    format: Int
+    mips: Int
+    samples: Int
+    usage: Int
+
+dfn gpu_validate_texture(d: TextureDesc) -> Int:
+    if d.width <= 0 or d.height <= 0:
+        return ERR_INVALID_DESC
+    if d.format < 0 or d.format >= FMT_COUNT:
+        return ERR_INVALID_DESC
+    if d.usage == 0 or (d.usage & (0 - 1 - TEX_ALL)) != 0:
+        return ERR_INVALID_USAGE
+    if d.samples != 1 and d.samples != 4:
+        return ERR_INVALID_DESC
+    if d.mips < 1 or d.mips > 16:
+        return ERR_INVALID_DESC
+    var w = d.width
+    var h = d.height
+    var i = 1
+    while i < d.mips:
+        w = w / 2
+        h = h / 2
+        if w < 1 or h < 1:
+            return ERR_INVALID_DESC
+        i = i + 1
+    if d.format == FMT_DEPTH24 and (d.usage & TEX_SAMPLED) != 0 and (d.usage & TEX_RENDER) == 0:
+        return ERR_INVALID_USAGE
+    return ERR_NONE
+
+// ---- generational handles ----
+// Velocodex has no linear types (yet), so handles are validated at
+// runtime, fail-closed: a stale generation or a double release is an
+// error value, never a silent alias of a recycled slot.
+struct Handle:
+    slot: Int
+    gen: Int
+    epoch: Int
+
+dfn handle_null() -> Handle:
+    return Handle(0 - 1, 0, 0)
+
+dfn handle_is_null(h: Handle) -> Bool:
+    return h.slot < 0
+
+struct LeaseTracker:
+    gens: [Int]
+    live: [Bool]
+    epoch: Int
+    live_count: Int
+
+dfn lease_new(epoch: Int) -> LeaseTracker:
+    return LeaseTracker(make_array(0, 0), make_array(0, false), epoch, 0)
+
+dfn lease_acquire(t: LeaseTracker) -> Handle:
+    var i = 0
+    while i < len(t.gens):
+        if not t.live[i]:
+            t.live[i] = true
+            t.live_count = t.live_count + 1
+            return Handle(i, t.gens[i], t.epoch)
+        i = i + 1
+    push(t.gens, 1)
+    push(t.live, true)
+    t.live_count = t.live_count + 1
+    return Handle(len(t.gens) - 1, 1, t.epoch)
+
+dfn lease_valid(t: LeaseTracker, h: Handle) -> Bool:
+    if h.slot < 0 or h.slot >= len(t.gens):
+        return false
+    if h.epoch != t.epoch:
+        return false
+    return t.live[h.slot] and t.gens[h.slot] == h.gen
+
+dfn lease_release(t: LeaseTracker, h: Handle) -> Int:
+    if not lease_valid(t, h):
+        return ERR_INVALID_HANDLE
+    t.live[h.slot] = false
+    t.gens[h.slot] = t.gens[h.slot] + 1
+    t.live_count = t.live_count - 1
+    return ERR_NONE
+
+// ---- frame ring: N slots, each locked until its fence completes ----
+struct FrameRing:
+    slots: Int
+    fences: [Int]
+    cursor: Int
+
+dfn ring_new(slots: Int) -> FrameRing:
+    var n = slots
+    if n < 1:
+        n = 1
+    return FrameRing(n, make_array(n, 0), 0)
+
+// Returns the next free slot, or -1 when every slot is still in flight.
+dfn ring_acquire(r: FrameRing, completed_fence: Int) -> Int:
+    var tried = 0
+    while tried < r.slots:
+        var s = (r.cursor + tried) % r.slots
+        if r.fences[s] <= completed_fence:
+            r.cursor = (s + 1) % r.slots
+            return s
+        tried = tried + 1
+    return 0 - 1
+
+dfn ring_submit(r: FrameRing, slot: Int, fence: Int) -> Unit:
+    if slot >= 0 and slot < r.slots:
+        r.fences[slot] = fence
+
+// ---- bounded LRU cache with a byte budget, explicit eviction ----
+struct LruCache:
+    keys: [Int]
+    sizes: [Int]
+    budget: Int
+    used: Int
+
+dfn cache_new(budget: Int) -> LruCache:
+    return LruCache(make_array(0, 0), make_array(0, 0), budget, 0)
+
+dfn _cache_find(c: LruCache, key: Int) -> Int:
+    var i = 0
+    while i < len(c.keys):
+        if c.keys[i] == key:
+            return i
+        i = i + 1
+    return 0 - 1
+
+dfn _cache_remove_at(c: LruCache, i: Int) -> Unit:
+    c.used = c.used - c.sizes[i]
+    var nk = make_array(0, 0)
+    var ns = make_array(0, 0)
+    var j = 0
+    while j < len(c.keys):
+        if j != i:
+            push(nk, c.keys[j])
+            push(ns, c.sizes[j])
+        j = j + 1
+    c.keys = nk
+    c.sizes = ns
+
+// Returns how many entries were evicted to make room, or -1 when the
+// entry can never fit the budget.
+dfn cache_put(c: LruCache, key: Int, size: Int) -> Int:
+    if size < 0 or size > c.budget:
+        return 0 - 1
+    var old = _cache_find(c, key)
+    if old >= 0:
+        _cache_remove_at(c, old)
+    var evicted = 0
+    while c.used + size > c.budget and len(c.keys) > 0:
+        _cache_remove_at(c, 0)
+        evicted = evicted + 1
+    push(c.keys, key)
+    push(c.sizes, size)
+    c.used = c.used + size
+    return evicted
+
+dfn cache_get(c: LruCache, key: Int) -> Bool:
+    var i = _cache_find(c, key)
+    if i < 0:
+        return false
+    var size = c.sizes[i]
+    _cache_remove_at(c, i)
+    push(c.keys, key)
+    push(c.sizes, size)
+    c.used = c.used + size
+    return true
+
+// ---- sim backend: the contract, implemented in memory ----
+// Resource kinds tracked per slot.
+const RES_BUFFER = 1
+const RES_TEXTURE = 2
+
+// Encoder state machine: idle -> recording -> (render pass) -> recording
+// -> finished command buffer -> submitted fence.
+const ENC_IDLE = 0
+const ENC_RECORDING = 1
+const ENC_RENDER = 2
+const ENC_FINISHED = 3
+
+struct SimGpu:
+    leases: LeaseTracker
+    kinds: [Int]
+    sizes: [Int]
+    enc: Int
+    draw_calls: Int
+    fence_serial: Int
+    completed_fence: Int
+    last_error: Int
+    fail_next: Int
+    lost: Bool
+    trace: [Str]
+
+dfn sim_new() -> SimGpu:
+    return SimGpu(lease_new(1), make_array(0, 0), make_array(0, 0), ENC_IDLE, 0, 0, 0, ERR_NONE, ERR_NONE, false, make_array(0, ""))
+
+dfn _sim_gate(d: SimGpu) -> Int:
+    if d.lost:
+        d.last_error = ERR_DEVICE_LOST
+        return ERR_DEVICE_LOST
+    if d.fail_next != ERR_NONE:
+        var e = d.fail_next
+        d.fail_next = ERR_NONE
+        d.last_error = e
+        return e
+    return ERR_NONE
+
+dfn sim_fail_next(d: SimGpu, e: Int) -> Unit:
+    d.fail_next = e
+
+dfn sim_lose_device(d: SimGpu) -> Unit:
+    d.lost = true
+    push(d.trace, "device-lost")
+
+dfn _sim_alloc(d: SimGpu, kind: Int, size: Int) -> Handle:
+    var h = lease_acquire(d.leases)
+    while len(d.kinds) <= h.slot:
+        push(d.kinds, 0)
+        push(d.sizes, 0)
+    d.kinds[h.slot] = kind
+    d.sizes[h.slot] = size
+    return h
+
+dfn sim_create_buffer(d: SimGpu, size: Int, usage: Int, memory: Int) -> Handle:
+    var e = gpu_validate_buffer(size, usage, memory)
+    if e != ERR_NONE:
+        d.last_error = e
+        return handle_null()
+    e = _sim_gate(d)
+    if e != ERR_NONE:
+        return handle_null()
+    var h = _sim_alloc(d, RES_BUFFER, size)
+    push(d.trace, "create-buffer " + str(size))
+    d.last_error = ERR_NONE
+    return h
+
+dfn sim_create_texture(d: SimGpu, desc: TextureDesc) -> Handle:
+    var e = gpu_validate_texture(desc)
+    if e != ERR_NONE:
+        d.last_error = e
+        return handle_null()
+    e = _sim_gate(d)
+    if e != ERR_NONE:
+        return handle_null()
+    var h = _sim_alloc(d, RES_TEXTURE, desc.width * desc.height * fmt_bytes_per_pixel(desc.format))
+    push(d.trace, "create-texture " + str(desc.width) + "x" + str(desc.height))
+    d.last_error = ERR_NONE
+    return h
+
+dfn sim_destroy(d: SimGpu, h: Handle) -> Int:
+    var e = lease_release(d.leases, h)
+    if e == ERR_NONE:
+        push(d.trace, "destroy " + str(h.slot))
+    d.last_error = e
+    return e
+
+dfn sim_begin_encoder(d: SimGpu) -> Int:
+    var e = _sim_gate(d)
+    if e != ERR_NONE:
+        return e
+    if d.enc != ENC_IDLE:
+        d.last_error = ERR_ENCODER_FAILED
+        return ERR_ENCODER_FAILED
+    d.enc = ENC_RECORDING
+    d.draw_calls = 0
+    push(d.trace, "begin-encoder")
+    d.last_error = ERR_NONE
+    return ERR_NONE
+
+dfn sim_begin_render(d: SimGpu, target: Handle) -> Int:
+    if d.enc != ENC_RECORDING:
+        d.last_error = ERR_ENCODER_FAILED
+        return ERR_ENCODER_FAILED
+    if not lease_valid(d.leases, target) or d.kinds[target.slot] != RES_TEXTURE:
+        d.last_error = ERR_INVALID_HANDLE
+        return ERR_INVALID_HANDLE
+    d.enc = ENC_RENDER
+    push(d.trace, "begin-render")
+    d.last_error = ERR_NONE
+    return ERR_NONE
+
+dfn sim_draw(d: SimGpu, vertices: Int) -> Int:
+    if d.enc != ENC_RENDER:
+        d.last_error = ERR_ENCODER_FAILED
+        return ERR_ENCODER_FAILED
+    if vertices <= 0:
+        d.last_error = ERR_INVALID_DESC
+        return ERR_INVALID_DESC
+    d.draw_calls = d.draw_calls + 1
+    push(d.trace, "draw " + str(vertices))
+    d.last_error = ERR_NONE
+    return ERR_NONE
+
+dfn sim_end_render(d: SimGpu) -> Int:
+    if d.enc != ENC_RENDER:
+        d.last_error = ERR_ENCODER_FAILED
+        return ERR_ENCODER_FAILED
+    d.enc = ENC_RECORDING
+    push(d.trace, "end-render")
+    d.last_error = ERR_NONE
+    return ERR_NONE
+
+// finish returns a command-buffer id (>0) or 0 with last_error set.
+dfn sim_finish(d: SimGpu) -> Int:
+    if d.enc != ENC_RECORDING:
+        d.last_error = ERR_ENCODER_FAILED
+        return 0
+    d.enc = ENC_FINISHED
+    push(d.trace, "finish draws=" + str(d.draw_calls))
+    d.last_error = ERR_NONE
+    return 1
+
+dfn sim_discard_encoder(d: SimGpu) -> Int:
+    if d.enc == ENC_IDLE:
+        d.last_error = ERR_ENCODER_FAILED
+        return ERR_ENCODER_FAILED
+    d.enc = ENC_IDLE
+    push(d.trace, "discard-encoder")
+    d.last_error = ERR_NONE
+    return ERR_NONE
+
+// submit returns the exact fence for this submission (>0) or 0 on error.
+dfn sim_submit(d: SimGpu, cmd: Int) -> Int:
+    var e = _sim_gate(d)
+    if e != ERR_NONE:
+        return 0
+    if d.enc != ENC_FINISHED or cmd != 1:
+        d.last_error = ERR_SUBMIT_FAILED
+        return 0
+    d.enc = ENC_IDLE
+    d.fence_serial = d.fence_serial + 1
+    push(d.trace, "submit fence=" + str(d.fence_serial))
+    d.last_error = ERR_NONE
+    return d.fence_serial
+
+dfn sim_poll_fence(d: SimGpu, fence: Int) -> Bool:
+    return fence > 0 and fence <= d.completed_fence
+
+// Test/driver hook: the GPU finished everything up to this fence.
+// Out-of-order completion is fine; fences are exact, not a watermark
+// the caller must guess at.
+dfn sim_complete_fence(d: SimGpu, fence: Int) -> Unit:
+    if fence > d.completed_fence:
+        d.completed_fence = fence
+    push(d.trace, "complete fence=" + str(fence))

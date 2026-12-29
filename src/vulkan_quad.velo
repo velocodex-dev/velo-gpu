@@ -1,0 +1,453 @@
+// velo-gpu Vulkan instanced-quad pipeline: presents one
+// flat instance lane (the velo-ui frame shape) in a single instanced
+// draw on the real device, headless offscreen + readback. SPIR-V is
+// embedded (quad_spirv.velo, generated from shaders/quad.vert|frag);
+// no shader compiler, no C shim, no link-time Vulkan at runtime.
+//
+// One instance = 10 floats: rect(x,y,w,h) color(r,g,b,a) radius pad.
+// Colors are sRGB 0..1 (linearized in shader, sRGB attachment), geometry in pixels, viewport as push
+// constants. Fragment does rounded-rect SDF coverage + alpha blend,
+// matching the WebGPU presenter lane semantics.
+
+import "vulkan.velo"
+import "quad_spirv.velo"
+
+const QUAD_STRIDE_FLOATS = 10
+
+// sRGB -> linear (pow 2.2, matching the D3D12 lane) without
+// importing std:math into every consumer's namespace: integer
+// part by multiplication, fraction by a sqrt chain over its
+// binary expansion.
+dfn vk_srgb_lin(x: Float) -> Float:
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    var result = x * x
+    var frac = 0.2
+    var root = @sqrt(x)
+    var i = 0
+    while i < 24:
+        frac = frac * 2.0
+        if frac >= 1.0:
+            result = result * root
+            frac = frac - 1.0
+        root = @sqrt(root)
+        i = i + 1
+    return result
+
+
+dfn _vk_sym2(d: VkGpu, name: Str) -> Int:
+    return vk_h_sym(d.lib, name)
+
+dfn vk_shader_module(d: VkGpu, sym: Int, words: [Int]) -> Int:
+    var code = vk_h_zero(len(words) * 4)
+    var i = 0
+    while i < len(words):
+        vk_h_w32(code, 4 * i, words[i])
+        i = i + 1
+    var ci = vk_h_zero(40)
+    vk_h_w32(ci, 0, 16)
+    vk_h_w64(ci, 24, len(words) * 4)
+    [unlock-memory-partial]:
+        vk_h_w64(ci, 32, @pbits(code))
+    var out = vk_h_zero(8)
+    var rc = 0
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(sym), d.device, ci, 0, out)
+    if rc != 0:
+        return 0
+    return vk_h_r64(out, 0)
+
+// vk_draw_quads renders `count` instances over a cleared offscreen
+// target and returns width*height packed RGBA pixels
+// (r | g<<8 | b<<16 | a<<24). Empty array + last_error on failure
+// (fail-closed, never a panic on the contract surface).
+dfn vk_draw_quads(d: VkGpu, width: Int, height: Int, bg_r: Float, bg_g: Float, bg_b: Float, instances: [Float], count: Int) -> [Int]:
+    // Stash clear color in heap memory up front: Float parameters
+    // are not reliably preserved across the many FFI calls below.
+    var clear_stash = vk_h_zero(16)
+    [unlock-memory-partial]:
+        @store_f32(clear_stash, vk_srgb_lin(bg_r))
+        @store_f32(@pfrombits(@pbits(clear_stash) + 4), vk_srgb_lin(bg_g))
+        @store_f32(@pfrombits(@pbits(clear_stash) + 8), vk_srgb_lin(bg_b))
+        @store_f32(@pfrombits(@pbits(clear_stash) + 12), 1.0)
+    var empty = make_array(0, 0)
+    if d.device == 0:
+        d.last_error = ERR_NO_DEVICE
+        return empty
+    if width <= 0 or height <= 0 or count < 0 or len(instances) < count * QUAD_STRIDE_FLOATS:
+        d.last_error = ERR_INVALID_DESC
+        return empty
+    var s_shader = _vk_sym2(d, "vkCreateShaderModule")
+    var s_destroy_shader = _vk_sym2(d, "vkDestroyShaderModule")
+    var s_pipeline_layout = _vk_sym2(d, "vkCreatePipelineLayout")
+    var s_destroy_layout = _vk_sym2(d, "vkDestroyPipelineLayout")
+    var s_graphics_pipelines = _vk_sym2(d, "vkCreateGraphicsPipelines")
+    var s_destroy_pipeline = _vk_sym2(d, "vkDestroyPipeline")
+    var s_cmd_bind_pipeline = _vk_sym2(d, "vkCmdBindPipeline")
+    var s_cmd_bind_vb = _vk_sym2(d, "vkCmdBindVertexBuffers")
+    var s_cmd_push = _vk_sym2(d, "vkCmdPushConstants")
+    var s_cmd_draw = _vk_sym2(d, "vkCmdDraw")
+    if s_shader == 0 or s_graphics_pipelines == 0 or s_cmd_draw == 0:
+        d.last_error = ERR_NO_DEVICE
+        return empty
+    var out = vk_h_zero(8)
+    var rc = 0
+    // ---- offscreen target (same shape as vk_clear_readback) ----
+    var ici = vk_h_zero(88)
+    vk_h_w32(ici, 0, 14)
+    vk_h_w32(ici, 20, 1)
+    vk_h_w32(ici, 24, 43)
+    vk_h_w32(ici, 28, width)
+    vk_h_w32(ici, 32, height)
+    vk_h_w32(ici, 36, 1)
+    vk_h_w32(ici, 40, 1)
+    vk_h_w32(ici, 44, 1)
+    vk_h_w32(ici, 48, 1)
+    vk_h_w32(ici, 56, 17)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_image), d.device, ici, 0, out)
+    if rc != 0:
+        d.last_error = ERR_OUT_OF_MEMORY
+        return empty
+    var image = vk_h_r64(out, 0)
+    var req = vk_h_zero(24)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_image_mem_req), d.device, image, req)
+    var img_type = vk_h_mem_type(d, vk_h_r32(req, 16), 1)
+    if img_type < 0:
+        img_type = vk_h_mem_type(d, vk_h_r32(req, 16), 0)
+    var img_mem = vk_h_alloc(d, vk_h_r64(req, 0), img_type)
+    if img_mem == 0:
+        return empty
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_bind_image_mem), d.device, image, img_mem, 0)
+    var ivci = vk_h_zero(80)
+    vk_h_w32(ivci, 0, 15)
+    vk_h_w64(ivci, 24, image)
+    vk_h_w32(ivci, 32, 1)
+    vk_h_w32(ivci, 36, 43)
+    vk_h_w32(ivci, 56, 1)
+    vk_h_w32(ivci, 64, 1)
+    vk_h_w32(ivci, 72, 1)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_image_view), d.device, ivci, 0, out)
+    var view = vk_h_r64(out, 0)
+    var att = vk_h_zero(36)
+    vk_h_w32(att, 4, 43)
+    vk_h_w32(att, 8, 1)
+    vk_h_w32(att, 12, 1)
+    vk_h_w32(att, 16, 0)
+    vk_h_w32(att, 20, 2)
+    vk_h_w32(att, 24, 1)
+    vk_h_w32(att, 32, 6)
+    var ref = vk_h_zero(8)
+    vk_h_w32(ref, 4, 2)
+    var sub = vk_h_zero(72)
+    vk_h_w32(sub, 24, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(sub, 32, @pbits(ref))
+    var dep = vk_h_zero(28)
+    vk_h_w32(dep, 4, 0 - 1)
+    vk_h_w32(dep, 8, 1024)
+    vk_h_w32(dep, 12, 4096)
+    vk_h_w32(dep, 16, 256)
+    vk_h_w32(dep, 20, 2048)
+    var rpci = vk_h_zero(64)
+    vk_h_w32(rpci, 0, 38)
+    vk_h_w32(rpci, 20, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(rpci, 24, @pbits(att))
+    vk_h_w32(rpci, 32, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(rpci, 40, @pbits(sub))
+    vk_h_w32(rpci, 48, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(rpci, 56, @pbits(dep))
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_render_pass), d.device, rpci, 0, out)
+    var rpass = vk_h_r64(out, 0)
+    var att_arr = vk_h_zero(8)
+    vk_h_w64(att_arr, 0, view)
+    var fbci = vk_h_zero(64)
+    vk_h_w32(fbci, 0, 37)
+    vk_h_w64(fbci, 24, rpass)
+    vk_h_w32(fbci, 32, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(fbci, 40, @pbits(att_arr))
+    vk_h_w32(fbci, 48, width)
+    vk_h_w32(fbci, 52, height)
+    vk_h_w32(fbci, 56, 1)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_framebuffer), d.device, fbci, 0, out)
+    var fbuf = vk_h_r64(out, 0)
+    // ---- readback buffer ----
+    var buf_size = width * height * 4
+    var bci = vk_h_zero(56)
+    vk_h_w32(bci, 0, 12)
+    vk_h_w64(bci, 24, buf_size)
+    vk_h_w32(bci, 32, 2)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_buffer), d.device, bci, 0, out)
+    var buffer = vk_h_r64(out, 0)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_buffer_mem_req), d.device, buffer, req)
+    var buf_type = vk_h_mem_type(d, vk_h_r32(req, 16), 6)
+    if buf_type < 0:
+        d.last_error = ERR_OUT_OF_MEMORY
+        return empty
+    var buf_mem = vk_h_alloc(d, vk_h_r64(req, 0), buf_type)
+    if buf_mem == 0:
+        return empty
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_bind_buffer_mem), d.device, buffer, buf_mem, 0)
+    // ---- instance vertex buffer (host visible, written once) ----
+    var vb_size = count * QUAD_STRIDE_FLOATS * 4
+    if vb_size <= 0:
+        vb_size = 4
+    var vbci = vk_h_zero(56)
+    vk_h_w32(vbci, 0, 12)
+    vk_h_w64(vbci, 24, vb_size)
+    vk_h_w32(vbci, 32, 128)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_buffer), d.device, vbci, 0, out)
+    var vbuffer = vk_h_r64(out, 0)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_buffer_mem_req), d.device, vbuffer, req)
+    var vb_type = vk_h_mem_type(d, vk_h_r32(req, 16), 6)
+    if vb_type < 0:
+        d.last_error = ERR_OUT_OF_MEMORY
+        return empty
+    var vb_mem = vk_h_alloc(d, vk_h_r64(req, 0), vb_type)
+    if vb_mem == 0:
+        return empty
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_bind_buffer_mem), d.device, vbuffer, vb_mem, 0)
+    var mapped = vk_h_zero(8)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_map_mem), d.device, vb_mem, 0, vb_size, 0, mapped)
+    if rc != 0:
+        d.last_error = ERR_OUT_OF_MEMORY
+        return empty
+    var vb_base = vk_h_r64(mapped, 0)
+    var fi = 0
+    while fi < count * QUAD_STRIDE_FLOATS:
+        [unlock-memory-partial]:
+            @store_f32(@pfrombits(vb_base + 4 * fi), instances[fi])
+        fi = fi + 1
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_unmap_mem), d.device, vb_mem)
+    // ---- shader modules + pipeline ----
+    var vert_mod = vk_shader_module(d, s_shader, quad_vert_spirv())
+    var frag_mod = vk_shader_module(d, s_shader, quad_frag_spirv())
+    if vert_mod == 0 or frag_mod == 0:
+        d.last_error = ERR_SUBMIT_FAILED
+        return empty
+    var main_name = vk_h_zero(8)
+    [unlock-memory-partial]:
+        @store_u8(@pfrombits(@pbits(main_name) + 0), 109)
+        @store_u8(@pfrombits(@pbits(main_name) + 1), 97)
+        @store_u8(@pfrombits(@pbits(main_name) + 2), 105)
+        @store_u8(@pfrombits(@pbits(main_name) + 3), 110)
+    var stages = vk_h_zero(96)
+    vk_h_w32(stages, 0, 18)
+    vk_h_w32(stages, 20, 1)
+    vk_h_w64(stages, 24, vert_mod)
+    [unlock-memory-partial]:
+        vk_h_w64(stages, 32, @pbits(main_name))
+    vk_h_w32(stages, 48, 18)
+    vk_h_w32(stages, 68, 16)
+    vk_h_w64(stages, 72, frag_mod)
+    [unlock-memory-partial]:
+        vk_h_w64(stages, 80, @pbits(main_name))
+    var binding = vk_h_zero(12)
+    vk_h_w32(binding, 4, QUAD_STRIDE_FLOATS * 4)
+    vk_h_w32(binding, 8, 1)
+    var attrs = vk_h_zero(48)
+    vk_h_w32(attrs, 0, 0)
+    vk_h_w32(attrs, 8, 109)
+    vk_h_w32(attrs, 16, 1)
+    vk_h_w32(attrs, 24, 109)
+    vk_h_w32(attrs, 28, 16)
+    vk_h_w32(attrs, 32, 2)
+    vk_h_w32(attrs, 40, 103)
+    vk_h_w32(attrs, 44, 32)
+    var vinput = vk_h_zero(48)
+    vk_h_w32(vinput, 0, 19)
+    vk_h_w32(vinput, 20, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(vinput, 24, @pbits(binding))
+    vk_h_w32(vinput, 32, 3)
+    [unlock-memory-partial]:
+        vk_h_w64(vinput, 40, @pbits(attrs))
+    var iasm = vk_h_zero(32)
+    vk_h_w32(iasm, 0, 20)
+    vk_h_w32(iasm, 20, 3)
+    var viewport = vk_h_zero(24)
+    vk_h_wf32(viewport, 8, float(width))
+    vk_h_wf32(viewport, 12, float(height))
+    vk_h_wf32(viewport, 20, 1.0)
+    var scissor = vk_h_zero(16)
+    vk_h_w32(scissor, 8, width)
+    vk_h_w32(scissor, 12, height)
+    var vpstate = vk_h_zero(48)
+    vk_h_w32(vpstate, 0, 22)
+    vk_h_w32(vpstate, 20, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(vpstate, 24, @pbits(viewport))
+    vk_h_w32(vpstate, 32, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(vpstate, 40, @pbits(scissor))
+    var rast = vk_h_zero(64)
+    vk_h_w32(rast, 0, 23)
+    vk_h_wf32(rast, 56, 1.0)
+    var msaa = vk_h_zero(48)
+    vk_h_w32(msaa, 0, 24)
+    vk_h_w32(msaa, 20, 1)
+    var blend_att = vk_h_zero(32)
+    vk_h_w32(blend_att, 0, 1)
+    vk_h_w32(blend_att, 4, 1)
+    vk_h_w32(blend_att, 8, 7)
+    vk_h_w32(blend_att, 16, 1)
+    vk_h_w32(blend_att, 20, 7)
+    vk_h_w32(blend_att, 28, 15)
+    var blend = vk_h_zero(56)
+    vk_h_w32(blend, 0, 26)
+    vk_h_w32(blend, 28, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(blend, 32, @pbits(blend_att))
+    var push_range = vk_h_zero(12)
+    vk_h_w32(push_range, 0, 1)
+    vk_h_w32(push_range, 8, 8)
+    var layout_ci = vk_h_zero(48)
+    vk_h_w32(layout_ci, 0, 30)
+    vk_h_w32(layout_ci, 32, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(layout_ci, 40, @pbits(push_range))
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(s_pipeline_layout), d.device, layout_ci, 0, out)
+    var layout = vk_h_r64(out, 0)
+    var gpci = vk_h_zero(144)
+    vk_h_w32(gpci, 0, 28)
+    vk_h_w32(gpci, 20, 2)
+    [unlock-memory-partial]:
+        vk_h_w64(gpci, 24, @pbits(stages))
+        vk_h_w64(gpci, 32, @pbits(vinput))
+        vk_h_w64(gpci, 40, @pbits(iasm))
+        vk_h_w64(gpci, 56, @pbits(vpstate))
+        vk_h_w64(gpci, 64, @pbits(rast))
+        vk_h_w64(gpci, 72, @pbits(msaa))
+        vk_h_w64(gpci, 88, @pbits(blend))
+    vk_h_w64(gpci, 104, layout)
+    vk_h_w64(gpci, 112, rpass)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(s_graphics_pipelines), d.device, 0, 1, gpci, 0, out)
+    if rc != 0:
+        d.last_error = ERR_SUBMIT_FAILED
+        return empty
+    var pipeline = vk_h_r64(out, 0)
+    // ---- command buffer: clear, bind, push viewport, one draw ----
+    var cpci = vk_h_zero(24)
+    vk_h_w32(cpci, 0, 39)
+    vk_h_w32(cpci, 16, 2)
+    vk_h_w32(cpci, 20, d.queue_family)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_cmd_pool), d.device, cpci, 0, out)
+    var pool = vk_h_r64(out, 0)
+    var cbai = vk_h_zero(32)
+    vk_h_w32(cbai, 0, 40)
+    vk_h_w64(cbai, 16, pool)
+    vk_h_w32(cbai, 28, 1)
+    var cmd_arr = vk_h_zero(8)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_alloc_cmd_bufs), d.device, cbai, cmd_arr)
+    var cmd = vk_h_r64(cmd_arr, 0)
+    var cbbi = vk_h_zero(32)
+    vk_h_w32(cbbi, 0, 42)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_begin_cmd), cmd, cbbi)
+    var vb_arr = vk_h_zero(8)
+    vk_h_w64(vb_arr, 0, vbuffer)
+    var vb_off = vk_h_zero(8)
+    var push_data = vk_h_zero(8)
+    vk_h_wf32(push_data, 0, float(width))
+    vk_h_wf32(push_data, 4, float(height))
+    var clear = clear_stash
+    var rpbi = vk_h_zero(64)
+    vk_h_w32(rpbi, 0, 43)
+    vk_h_w64(rpbi, 16, rpass)
+    vk_h_w64(rpbi, 24, fbuf)
+    vk_h_w32(rpbi, 40, width)
+    vk_h_w32(rpbi, 44, height)
+    vk_h_w32(rpbi, 48, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(rpbi, 56, @pbits(clear))
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_cmd_begin_rp), cmd, rpbi, 0)
+        @call_ptr(@pfrombits(s_cmd_bind_pipeline), cmd, 0, pipeline)
+        @call_ptr(@pfrombits(s_cmd_bind_vb), cmd, 0, 1, vb_arr, vb_off)
+        @call_ptr(@pfrombits(s_cmd_push), cmd, layout, 1, 0, 8, push_data)
+        @call_ptr(@pfrombits(s_cmd_draw), cmd, 6, count, 0, 0)
+        @call_ptr(@pfrombits(d.s_cmd_end_rp), cmd)
+    var copy_region = vk_h_zero(56)
+    vk_h_w32(copy_region, 16, 1)
+    vk_h_w32(copy_region, 28, 1)
+    vk_h_w32(copy_region, 44, width)
+    vk_h_w32(copy_region, 48, height)
+    vk_h_w32(copy_region, 52, 1)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_cmd_copy_image_buffer), cmd, image, 6, buffer, 1, copy_region)
+        rc = @call_ptr(@pfrombits(d.s_end_cmd), cmd)
+    var fci = vk_h_zero(24)
+    vk_h_w32(fci, 0, 8)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_fence), d.device, fci, 0, out)
+    var fence = vk_h_r64(out, 0)
+    var si = vk_h_zero(72)
+    vk_h_w32(si, 0, 4)
+    vk_h_w32(si, 40, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(si, 48, @pbits(cmd_arr))
+        rc = @call_ptr(@pfrombits(d.s_queue_submit), d.queue, 1, si, fence)
+    if rc != 0:
+        d.last_error = ERR_SUBMIT_FAILED
+        return empty
+    d.fence_serial = d.fence_serial + 1
+    var fence_arr = vk_h_zero(8)
+    vk_h_w64(fence_arr, 0, fence)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_wait_fences), d.device, 1, fence_arr, 1, 0 - 1)
+    if rc != 0:
+        d.last_error = ERR_DEVICE_LOST
+        return empty
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_map_mem), d.device, buf_mem, 0, buf_size, 0, mapped)
+    var pixels = make_array(width * height, 0)
+    if rc == 0:
+        var base = vk_h_r64(mapped, 0)
+        var pi = 0
+        while pi < width * height:
+            [unlock-memory-partial]:
+                pixels[pi] = @load_u32(@pfrombits(base + 4 * pi))
+            pi = pi + 1
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(d.s_unmap_mem), d.device, buf_mem)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_destroy_fence), d.device, fence, 0)
+        @call_ptr(@pfrombits(d.s_destroy_cmd_pool), d.device, pool, 0)
+        @call_ptr(@pfrombits(s_destroy_pipeline), d.device, pipeline, 0)
+        @call_ptr(@pfrombits(s_destroy_layout), d.device, layout, 0)
+        @call_ptr(@pfrombits(s_destroy_shader), d.device, vert_mod, 0)
+        @call_ptr(@pfrombits(s_destroy_shader), d.device, frag_mod, 0)
+        @call_ptr(@pfrombits(d.s_destroy_buffer), d.device, vbuffer, 0)
+        @call_ptr(@pfrombits(d.s_free_mem), d.device, vb_mem, 0)
+        @call_ptr(@pfrombits(d.s_destroy_buffer), d.device, buffer, 0)
+        @call_ptr(@pfrombits(d.s_free_mem), d.device, buf_mem, 0)
+        @call_ptr(@pfrombits(d.s_destroy_framebuffer), d.device, fbuf, 0)
+        @call_ptr(@pfrombits(d.s_destroy_render_pass), d.device, rpass, 0)
+        @call_ptr(@pfrombits(d.s_destroy_image_view), d.device, view, 0)
+        @call_ptr(@pfrombits(d.s_destroy_image), d.device, image, 0)
+        @call_ptr(@pfrombits(d.s_free_mem), d.device, img_mem, 0)
+    d.last_error = ERR_NONE
+    return pixels
