@@ -4,6 +4,12 @@ GPU programming for Velocodex, in pure Velo. Build and test against
 an in-memory device anywhere, then present with Vulkan on Linux or
 D3D12 on Windows.
 
+![velo-gpu D3D12 showcase](assets/showcase.gif)
+
+*Presenting the velo-ui showcase through the D3D12 backend: quads,
+text and the logo in one instanced draw per lane.
+[Poster](assets/showcase.png) · [MP4](assets/showcase.mp4)*
+
 ## Requirements
 
 Velocodex **0.3.0 Alpha or newer**.

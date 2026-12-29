@@ -4,3 +4,4 @@ velo.lock
 *.ppm
 *.png
 !docs/*.png
+!assets/*.png
