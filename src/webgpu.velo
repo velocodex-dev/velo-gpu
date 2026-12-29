@@ -111,12 +111,36 @@ dfn mat_rotate_z(a: Float) -> Mat4:
     return m
 
 // Translate * rotate Y * rotate X * rotate Z * scale.
+// One allocation: the composed rotation is written directly,
+// so per-draw use does not churn nine intermediate matrices
+// through the arena every frame.
+dfn _trs_into(out: [Float], base: Int, x: Float, y: Float, z: Float, rx: Float, ry: Float, rz: Float, sx: Float, sy: Float, sz: Float) -> Unit:
+    var cx = cos(rx)
+    var snx = sin(rx)
+    var cy = cos(ry)
+    var sny = sin(ry)
+    var cz = cos(rz)
+    var snz = sin(rz)
+    out[base + 0] = (cy * cz + sny * snx * snz) * sx
+    out[base + 1] = cx * snz * sx
+    out[base + 2] = (0.0 - sny * cz + cy * snx * snz) * sx
+    out[base + 3] = 0.0
+    out[base + 4] = (0.0 - cy * snz + sny * snx * cz) * sy
+    out[base + 5] = cx * cz * sy
+    out[base + 6] = (sny * snz + cy * snx * cz) * sy
+    out[base + 7] = 0.0
+    out[base + 8] = sny * cx * sz
+    out[base + 9] = (0.0 - snx) * sz
+    out[base + 10] = cy * cx * sz
+    out[base + 11] = 0.0
+    out[base + 12] = x
+    out[base + 13] = y
+    out[base + 14] = z
+    out[base + 15] = 1.0
+
 dfn mat_trs(x: Float, y: Float, z: Float, rx: Float, ry: Float, rz: Float, sx: Float, sy: Float, sz: Float) -> Mat4:
-    var m = mat_translate(x, y, z)
-    m = mat_mul(m, mat_rotate_y(ry))
-    m = mat_mul(m, mat_rotate_x(rx))
-    m = mat_mul(m, mat_rotate_z(rz))
-    m = mat_mul(m, mat_scale(sx, sy, sz))
+    var m = Mat4(make_array(16, 0.0))
+    _trs_into(m.m, 0, x, y, z, rx, ry, rz, sx, sy, sz)
     return m
 
 // Perspective projection, WebGPU clip z in 0..1, y up.
@@ -348,16 +372,31 @@ struct WebGpu:
     cam_x: Float
     cam_y: Float
     cam_z: Float
-    view_proj: Mat4
+    view_proj: [Float]
+    scratch: [Float]
+    scratch2: [Float]
     mesh_count: Int
     pending_ids: [Int]
     pending_verts: [[Float]]
     pending_indices: [[Int]]
     draw_mesh: [Int]
     draw_data: [Float]
+    draw_count: Int
+    packet: Ptr
+    packet_cap: Int
+    input_buf: Ptr
+    parse_pos: Int
 
 dfn _wgpu_blank(width: Int, height: Int) -> WebGpu:
-    return WebGpu(false, width, height, 0, false, 0, 0, 0, "", "", "", 0.05, 0.07, 0.12, 0.5, 0.8, 0.6, 0.0, 2.0, 6.0, mat_identity(), 0, make_array(0, 0), make_array(0, make_array(0, 0.0)), make_array(0, make_array(0, 0)), make_array(0, 0), make_array(0, 0.0))
+    // Draw buffers are preallocated once and reused every
+    // frame (draw_count is the live length): reallocating the
+    // draw list per frame leaks arena memory in a long-lived
+    // worker, because the arrays escape into this handle and
+    // the reclaim pass cannot prove them dead.
+    var gpu = WebGpu(false, width, height, 0, false, 0, 0, 0, "", "", "", 0.05, 0.07, 0.12, 0.5, 0.8, 0.6, 0.0, 2.0, 6.0, make_array(16, 0.0), make_array(16, 0.0), make_array(16, 0.0), 0, make_array(0, 0), make_array(0, make_array(0, 0.0)), make_array(0, make_array(0, 0)), make_array(0, 0), make_array(0, 0.0), 0, @alloc(16384), 16384, @alloc(512), 0)
+    gpu.draw_mesh = make_array(512, 0)
+    gpu.draw_data = make_array(18432, 0.0)
+    return gpu
 
 [wasm32]:
     dfn _wgpu_open_impl(width: Int, height: Int, title: Str) -> WebGpu:
@@ -402,57 +441,173 @@ dfn webgpu_camera(gpu: WebGpu, ex: Float, ey: Float, ez: Float, tx: Float, ty: F
     gpu.cam_x = ex
     gpu.cam_y = ey
     gpu.cam_z = ez
+    // Perspective and look-at composed in scratch buffers:
+    // no per-frame matrix allocation.
     var aspect = float(gpu.width) / float(gpu.height)
-    var proj = mat_perspective(fov_deg, aspect, 0.1, 100.0)
-    var view = mat_look_at(ex, ey, ez, tx, ty, tz, 0.0, 1.0, 0.0)
-    gpu.view_proj = mat_mul(proj, view)
+    var f = 1.0 / tan(fov_deg * 3.14159265358979 / 360.0)
+    var proj = gpu.scratch
+    var i = 0
+    while i < 16:
+        proj[i] = 0.0
+        i = i + 1
+    proj[0] = f / aspect
+    proj[5] = f
+    proj[10] = 100.0 / (0.1 - 100.0)
+    proj[11] = 0.0 - 1.0
+    proj[14] = 100.0 * 0.1 / (0.1 - 100.0)
+    var fx = tx - ex
+    var fy = ty - ey
+    var fz = tz - ez
+    var fl = sqrt(fx * fx + fy * fy + fz * fz)
+    if fl < 0.000001:
+        fx = 0.0
+        fy = 0.0
+        fz = 0.0 - 1.0
+    else:
+        fx = fx / fl
+        fy = fy / fl
+        fz = fz / fl
+    var sx = fy * 0.0 - fz * 1.0
+    var sy = fz * 0.0 - fx * 0.0
+    var sz = fx * 1.0 - fy * 0.0
+    var sl = sqrt(sx * sx + sy * sy + sz * sz)
+    if sl < 0.000001:
+        sx = 1.0
+        sy = 0.0
+        sz = 0.0
+    else:
+        sx = sx / sl
+        sy = sy / sl
+        sz = sz / sl
+    var ux = sy * fz - sz * fy
+    var uy = sz * fx - sx * fz
+    var uz = sx * fy - sy * fx
+    var view = gpu.scratch2
+    i = 0
+    while i < 16:
+        view[i] = 0.0
+        i = i + 1
+    view[0] = sx
+    view[4] = sy
+    view[8] = sz
+    view[1] = ux
+    view[5] = uy
+    view[9] = uz
+    view[2] = 0.0 - fx
+    view[6] = 0.0 - fy
+    view[10] = 0.0 - fz
+    view[12] = 0.0 - (sx * ex + sy * ey + sz * ez)
+    view[13] = 0.0 - (ux * ex + uy * ey + uz * ez)
+    view[14] = fx * ex + fy * ey + fz * ez
+    view[15] = 1.0
+    _mul_into(gpu.view_proj, 0, proj, 0, view, 0)
 
 dfn webgpu_light(gpu: WebGpu, x: Float, y: Float, z: Float) -> Unit:
-    var n = _norm3(x, y, z)
-    gpu.light_x = n[0]
-    gpu.light_y = n[1]
-    gpu.light_z = n[2]
+    var l = sqrt(x * x + y * y + z * z)
+    if l < 0.000001:
+        gpu.light_x = 0.0
+        gpu.light_y = 0.0
+        gpu.light_z = 1.0
+        return
+    gpu.light_x = x / l
+    gpu.light_y = y / l
+    gpu.light_z = z / l
 
 dfn webgpu_clear(gpu: WebGpu, r: Float, g: Float, b: Float) -> Unit:
     gpu.clear_r = r
     gpu.clear_g = g
     gpu.clear_b = b
 
+// a * b into out[base..base+16], no allocation.
+dfn _mul_into(out: [Float], base: Int, a: [Float], abase: Int, b: [Float], bbase: Int) -> Unit:
+    var c = 0
+    while c < 4:
+        var r = 0
+        while r < 4:
+            var sum = 0.0
+            var k = 0
+            while k < 4:
+                sum = sum + a[abase + k * 4 + r] * b[bbase + c * 4 + k]
+                k = k + 1
+            out[base + c * 4 + r] = sum
+            r = r + 1
+        c = c + 1
+
+// Reserve the next draw slot, growing the preallocated
+// buffers (doubling) only when a frame exceeds every
+// previous frame's draw count.
+dfn _draw_slot(gpu: WebGpu, mesh_id: Int) -> Int:
+    if gpu.draw_count >= len(gpu.draw_mesh):
+        var cap = len(gpu.draw_mesh) * 2
+        var mesh = make_array(cap, 0)
+        var data = make_array(cap * 36, 0.0)
+        var i = 0
+        while i < gpu.draw_count:
+            mesh[i] = gpu.draw_mesh[i]
+            i = i + 1
+        i = 0
+        while i < gpu.draw_count * 36:
+            data[i] = gpu.draw_data[i]
+            i = i + 1
+        gpu.draw_mesh = mesh
+        gpu.draw_data = data
+    var slot = gpu.draw_count
+    gpu.draw_count = gpu.draw_count + 1
+    gpu.draw_mesh[slot] = mesh_id
+    return slot * 36
+
 // Queue one draw of a registered mesh under a model matrix.
 dfn webgpu_draw(gpu: WebGpu, mesh_id: Int, model: Mat4, r: Float, g: Float, b: Float, a: Float) -> Unit:
-    var mvp = mat_mul(gpu.view_proj, model)
-    push(gpu.draw_mesh, mesh_id)
+    var base = _draw_slot(gpu, mesh_id)
+    _mul_into(gpu.draw_data, base, gpu.view_proj, 0, model.m, 0)
     var i = 0
     while i < 16:
-        push(gpu.draw_data, mvp.m[i])
+        gpu.draw_data[base + 16 + i] = model.m[i]
         i = i + 1
-    i = 0
-    while i < 16:
-        push(gpu.draw_data, model.m[i])
-        i = i + 1
-    push(gpu.draw_data, r)
-    push(gpu.draw_data, g)
-    push(gpu.draw_data, b)
-    push(gpu.draw_data, a)
+    gpu.draw_data[base + 32] = r
+    gpu.draw_data[base + 33] = g
+    gpu.draw_data[base + 34] = b
+    gpu.draw_data[base + 35] = a
 
 // Queue one draw by translation / rotation (radians) / scale.
+// Zero allocation: model and MVP are composed in place.
 dfn webgpu_draw_trs(gpu: WebGpu, mesh_id: Int, x: Float, y: Float, z: Float, rx: Float, ry: Float, rz: Float, sx: Float, sy: Float, sz: Float, r: Float, g: Float, b: Float) -> Unit:
-    webgpu_draw(gpu, mesh_id, mat_trs(x, y, z, rx, ry, rz, sx, sy, sz), r, g, b, 1.0)
+    var base = _draw_slot(gpu, mesh_id)
+    _trs_into(gpu.draw_data, base + 16, x, y, z, rx, ry, rz, sx, sy, sz)
+    _mul_into(gpu.scratch, 0, gpu.view_proj, 0, gpu.draw_data, base + 16)
+    var i = 0
+    while i < 16:
+        gpu.draw_data[base + i] = gpu.scratch[i]
+        i = i + 1
+    gpu.draw_data[base + 32] = r
+    gpu.draw_data[base + 33] = g
+    gpu.draw_data[base + 34] = b
+    gpu.draw_data[base + 35] = 1.0
 
 // ---- frame input (wasm32: one line per frame on WASI stdin) ----
 
 [wasm32]:
-    dfn _wgpu_parse_int(s: Str, pos: [Int]) -> Int:
-        while pos[0] < len(s) and s[pos[0]] == 32:
-            pos[0] = pos[0] + 1
-        var neg = false
-        if pos[0] < len(s) and s[pos[0]] == 45:
-            neg = true
-            pos[0] = pos[0] + 1
+    dfn _wgpu_byte(buf: Ptr, i: Int) -> Int:
         var v = 0
-        while pos[0] < len(s) and s[pos[0]] >= 48 and s[pos[0]] <= 57:
-            v = v * 10 + (s[pos[0]] - 48)
-            pos[0] = pos[0] + 1
+        [unlock-memory-partial]:
+            v = @load_u8(@pfrombits(@pbits(buf) + i))
+        return v
+
+    // Parse one signed int at gpu.parse_pos, advancing it.
+    // (A tuple return would allocate per call.)
+    dfn _wgpu_parse_int(gpu: WebGpu, buf: Ptr, n: Int) -> Int:
+        var p = gpu.parse_pos
+        while p < n and _wgpu_byte(buf, p) == 32:
+            p = p + 1
+        var neg = false
+        if p < n and _wgpu_byte(buf, p) == 45:
+            neg = true
+            p = p + 1
+        var v = 0
+        while p < n and _wgpu_byte(buf, p) >= 48 and _wgpu_byte(buf, p) <= 57:
+            v = v * 10 + (_wgpu_byte(buf, p) - 48)
+            p = p + 1
+        gpu.parse_pos = p
         if neg:
             return 0 - v
         return v
@@ -469,36 +624,37 @@ dfn webgpu_draw_trs(gpu: WebGpu, mesh_id: Int, x: Float, y: Float, z: Float, rx:
     // Input line: I <time_ms> <mouse_x> <mouse_y> <closed>
     //             <keys as hex, or ->
     // The host blocks in fd_read until the page sends the next
-    // frame tick, which is also the frame pacing.
+    // frame tick, which is also the frame pacing. Parsed in
+    // place from the read buffer: no per-frame array or string
+    // allocation on the common no-keys path.
     dfn _wgpu_poll_impl(gpu: WebGpu) -> Unit:
-        var buf = @alloc(512)
+        // Reused across frames: @alloc/@free does not return
+        // arena memory in a long-lived wasm worker.
+        var buf = gpu.input_buf
         var n = 0
         [unlock-memory-partial]:
             n = @read(0, buf, 512)
         if n <= 0:
-            @free(buf)
             gpu.closed = true
             return
-        var bytes = make_array(0, 0)
-        [unlock-memory-partial]:
-            var i = 0
-            while i < n:
-                push(bytes, @load_u8(@pfrombits(@pbits(buf) + i)))
-                i = i + 1
-        @free(buf)
-        var line = str_from_bytes(bytes)
-        var pos = [1]
-        gpu.time_ms = _wgpu_parse_int(line, pos)
-        gpu.mouse_x = _wgpu_parse_int(line, pos)
-        gpu.mouse_y = _wgpu_parse_int(line, pos)
-        gpu.closed = _wgpu_parse_int(line, pos) != 0
-        while pos[0] < len(line) and line[pos[0]] == 32:
-            pos[0] = pos[0] + 1
-        var key_bytes = make_array(0, 0)
-        while pos[0] + 1 < len(line) and line[pos[0]] != 45 and line[pos[0]] != 10:
-            push(key_bytes, _wgpu_hex_val(line[pos[0]]) * 16 + _wgpu_hex_val(line[pos[0] + 1]))
-            pos[0] = pos[0] + 2
-        gpu.keys = str_from_bytes(key_bytes)
+        gpu.parse_pos = 1
+        var time_ms = _wgpu_parse_int(gpu, buf, n)
+        var mouse_x = _wgpu_parse_int(gpu, buf, n)
+        var mouse_y = _wgpu_parse_int(gpu, buf, n)
+        var closed = _wgpu_parse_int(gpu, buf, n)
+        var pos = gpu.parse_pos
+        gpu.time_ms = time_ms
+        gpu.mouse_x = mouse_x
+        gpu.mouse_y = mouse_y
+        gpu.closed = closed != 0
+        while pos < n and _wgpu_byte(buf, pos) == 32:
+            pos = pos + 1
+        if pos + 1 < n and _wgpu_byte(buf, pos) != 45 and _wgpu_byte(buf, pos) != 10:
+            var key_bytes = make_array(0, 0)
+            while pos + 1 < n and _wgpu_byte(buf, pos) != 45 and _wgpu_byte(buf, pos) != 10:
+                push(key_bytes, _wgpu_hex_val(_wgpu_byte(buf, pos)) * 16 + _wgpu_hex_val(_wgpu_byte(buf, pos + 1)))
+                pos = pos + 2
+            gpu.keys = str_from_bytes(key_bytes)
 
 [windows_x64]:
     dfn _wgpu_poll_impl(gpu: WebGpu) -> Unit:
@@ -520,8 +676,7 @@ dfn webgpu_frame(gpu: WebGpu) -> Bool:
         return false
     gpu.keys = ""
     _wgpu_poll_impl(gpu)
-    gpu.draw_mesh = make_array(0, 0)
-    gpu.draw_data = make_array(0, 0.0)
+    gpu.draw_count = 0
     return not gpu.closed
 
 // ---- present (wasm32: one "VG3D" packet on WASI stdout) ----
@@ -536,12 +691,15 @@ dfn webgpu_frame(gpu: WebGpu) -> Bool:
 //   color rgba f32.
 [wasm32]:
     dfn _wgpu_present_impl(gpu: WebGpu) -> Bool:
-        var total = 80 + len(gpu.draw_mesh) * 148
+        var total = 80 + gpu.draw_count * 148
         var mi = 0
         while mi < len(gpu.pending_ids):
             total = total + 12 + len(gpu.pending_verts[mi]) * 4 + len(gpu.pending_indices[mi]) * 4
             mi = mi + 1
-        var buf = @alloc(total)
+        if gpu.packet_cap < total:
+            gpu.packet = @alloc(total)
+            gpu.packet_cap = total
+        var buf = gpu.packet
         var off = 0
         [unlock-memory-partial]:
             @store_u8(buf, 86)
@@ -552,7 +710,7 @@ dfn webgpu_frame(gpu: WebGpu) -> Bool:
             @store_u32(@pfrombits(@pbits(buf) + 8), gpu.width)
             @store_u32(@pfrombits(@pbits(buf) + 12), gpu.height)
             @store_u32(@pfrombits(@pbits(buf) + 16), len(gpu.pending_ids))
-            @store_u32(@pfrombits(@pbits(buf) + 20), len(gpu.draw_mesh))
+            @store_u32(@pfrombits(@pbits(buf) + 20), gpu.draw_count)
             @store_f32(@pfrombits(@pbits(buf) + 24), gpu.clear_r)
             @store_f32(@pfrombits(@pbits(buf) + 28), gpu.clear_g)
             @store_f32(@pfrombits(@pbits(buf) + 32), gpu.clear_b)
@@ -587,7 +745,7 @@ dfn webgpu_frame(gpu: WebGpu) -> Bool:
                     ii = ii + 1
                 mi = mi + 1
             var d = 0
-            while d < len(gpu.draw_mesh):
+            while d < gpu.draw_count:
                 var db = @pbits(buf) + off
                 @store_u32(@pfrombits(db), gpu.draw_mesh[d])
                 var k = 0
@@ -603,10 +761,10 @@ dfn webgpu_frame(gpu: WebGpu) -> Bool:
                     written = total
                 else:
                     written = written + w
-        @free(buf)
-        gpu.pending_ids = make_array(0, 0)
-        gpu.pending_verts = make_array(0, make_array(0, 0.0))
-        gpu.pending_indices = make_array(0, make_array(0, 0))
+        if len(gpu.pending_ids) > 0:
+            gpu.pending_ids = make_array(0, 0)
+            gpu.pending_verts = make_array(0, make_array(0, 0.0))
+            gpu.pending_indices = make_array(0, make_array(0, 0))
         gpu.presented = gpu.presented + 1
         return true
 

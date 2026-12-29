@@ -111,7 +111,7 @@ webgpu_camera(gpu, 0.0, 2.0, 6.0, 0.0, 0.0, 0.0, 55.0)
 webgpu_clear(gpu, 0.1, 0.2, 0.3)
 webgpu_draw_trs(gpu, cube_id, 0.0, 0.0, 0.0, 0.3, 0.5, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0)
 webgpu_draw(gpu, sphere_id, mat_translate(2.0, 0.0, 0.0), 0.0, 1.0, 0.0, 1.0)
-check(len(gpu.draw_mesh) == 2 and len(gpu.draw_data) == 72, "draw list packed 36 floats each")
+check(gpu.draw_count == 2 and gpu.draw_data[35] == 1.0 and gpu.draw_data[71] == 1.0, "draw list packed 36 floats each, preallocated buffer")
 if gpu.ok:
     check(gpu.adapter != "", "wasm adapter named")
 else:
