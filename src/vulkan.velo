@@ -77,6 +77,10 @@ var _vk_scratch_off = 0
 dfn vk_h_scratch_reset() -> Unit:
     _vk_scratch_off = 0
 
+dfn _vk_null() -> Ptr:
+    [unlock-memory-partial]:
+        return @pfrombits(0)
+
 dfn _vk_zero(n: Int) -> Ptr:
     var need = (n + 15) / 16 * 16
     if _vk_scratch_off + need > 262144:
@@ -84,7 +88,7 @@ dfn _vk_zero(n: Int) -> Ptr:
         [unlock-memory-partial]:
             @memset(p, 0, n)
         return p
-    var out = @alloc(0)
+    var out = _vk_null()
     [unlock-memory-partial]:
         out = @pfrombits(@pbits(_vk_scratch) + _vk_scratch_off)
         @memset(out, 0, n)
