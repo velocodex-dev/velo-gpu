@@ -107,6 +107,10 @@ dfn _sc_sym(sc: VkSwapchain, name: Str) -> Int:
 // Per-frame struct scratch, carved once: present used to @alloc
 // ~20 small Vulkan structs per frame, which escapes arena
 // reclaim and leaks (~1 KB/frame measured on Lavapipe).
+dfn _sc_null() -> Ptr:
+    [unlock-memory-partial]:
+        return @pfrombits(0)
+
 dfn _sc_scratch(sc: VkSwapchain, off: Int) -> Ptr:
     var bits = 0
     [unlock-memory-partial]:
@@ -115,7 +119,7 @@ dfn _sc_scratch(sc: VkSwapchain, off: Int) -> Ptr:
         sc.scratch = vk_h_zero(2048)
         [unlock-memory-partial]:
             bits = @pbits(sc.scratch)
-    var out = @alloc(0)
+    var out = _sc_null()
     [unlock-memory-partial]:
         out = @pfrombits(bits + off)
     return out
