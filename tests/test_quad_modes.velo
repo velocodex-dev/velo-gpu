@@ -1,0 +1,666 @@
+// Quad lane modes on the real Vulkan device (lavapipe counts):
+// radius-0 fill at full coverage, inside border, vertical
+// gradient, shadow falloff, per-instance clip. 22-float quad
+// instances and 16-float glyph instances throughout.
+// Run: vulkan-lavapipe velocodex run tests/test_quad_modes.velo
+import "../src/vulkan"
+import "../src/vulkan_quad"
+import "../src/vulkan_glyph"
+import "../src/vulkan_fx"
+import "std:math"
+
+var passed = 0
+
+dfn check(cond: Bool, msg: Str) -> Unit:
+    if not cond:
+        panic("FAIL: " + msg)
+    passed = passed + 1
+
+dfn px(pixels: [Int], w: Int, x: Int, y: Int) -> (Int, Int, Int):
+    var p = pixels[y * w + x]
+    return (p & 255, (p >> 8) & 255, (p >> 16) & 255)
+
+// Recover linear coverage from a white-on-black readback byte:
+// the attachment stores sRGB(cov), so decode it back.
+dfn cov_of(byte: Int) -> Float:
+    var c = float(byte) / 255.0
+    if c <= 0.04045:
+        return c / 12.92
+    return pow((c + 0.055) / 1.055, 2.4)
+
+dfn row_cov_sum(pixels: [Int], w: Int, y: Int, x_from: Int, x_to: Int) -> Float:
+    var total = 0.0
+    var x = x_from
+    while x < x_to:
+        var t = px(pixels, w, x, y)
+        total = total + cov_of(t.0)
+        x = x + 1
+    return total
+
+var vk = vk_open()
+check(vk.device != 0, "vulkan device opens")
+
+// radius 0, opaque blue on black: interior must be full 255,
+// not the old 50% coverage (187).
+var inst = [10.0, 10.0, 40.0, 20.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+var pixels = vk_draw_quads(vk, 100, 50, 0.0, 0.0, 0.0, inst, 1)
+check(len(pixels) == 5000, "radius0 render size")
+var (r, g, b) = px(pixels, 100, 30, 20)
+check(b == 255 and r == 0, "radius0 interior full coverage")
+var (r2, g2, b2) = px(pixels, 100, 5, 5)
+check(b2 == 0, "outside quad black")
+
+// border: white fill, 3px red ring
+var inst_b = [10.0, 10.0, 40.0, 20.0, 1.0, 1.0, 1.0, 1.0, 6.0, 1.0, 1.0, 0.0, 0.0, 1.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_b = vk_draw_quads(vk, 100, 50, 0.0, 0.0, 0.0, inst_b, 1)
+var (br, bg, bb) = px(pixels_b, 100, 11, 20)
+check(br > 200 and bg < 60, "border ring red at edge")
+var (ir, ig, ib) = px(pixels_b, 100, 30, 20)
+check(ir == 255 and ig == 255 and ib == 255, "border interior white")
+
+// gradient: black top -> white bottom
+var inst_g = [10.0, 10.0, 40.0, 20.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_g = vk_draw_quads(vk, 100, 50, 0.0, 0.0, 0.0, inst_g, 1)
+var (tr, tg, tb) = px(pixels_g, 100, 30, 11)
+var (dr, dg, db) = px(pixels_g, 100, 30, 28)
+check(tr < 40, "gradient top dark")
+check(dr > 200, "gradient bottom light")
+
+// shadow: black alpha 0.5, blur 8, expanded rect per contract,
+// over white background: center darker than far field, edge
+// between the two.
+var inst_s = [12.0, 2.0, 56.0, 36.0, 0.0, 0.0, 0.0, 0.5, 14.0, 3.0, 0.0, 0.0, 0.0, 0.5, 0.0, 8.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_s = vk_draw_quads(vk, 100, 50, 1.0, 1.0, 1.0, inst_s, 1)
+var (sr, sg, sb) = px(pixels_s, 100, 40, 20)
+var (er, eg, eb) = px(pixels_s, 100, 13, 20)
+var (fr, fg, fb) = px(pixels_s, 100, 95, 45)
+check(fr == 255, "shadow far field white")
+check(sr < 200, "shadow center darkened")
+check(er > sr and er < 255, "shadow edge falloff between")
+
+// clip: blue quad 10..50 x, clipped to x 10..30: inside pixel
+// blue, outside-clip pixel stays black even though the quad
+// covers it.
+var inst_c = [10.0, 10.0, 40.0, 20.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0, 10.0, 20.0, 20.0]
+var pixels_c = vk_draw_quads(vk, 100, 50, 0.0, 0.0, 0.0, inst_c, 1)
+var (cr, cg, cb) = px(pixels_c, 100, 20, 20)
+check(cb == 255, "clip inside pixel coloured")
+var (orx, og, ob) = px(pixels_c, 100, 40, 20)
+check(ob == 0, "clip outside pixel stays background")
+
+// glyph clip: opaque 8x8 atlas, white glyph rect 10..50 x
+// clipped to x 10..30 through the glyph lane.
+var atlas = make_array(64, 255)
+var glyph = [10.0, 10.0, 40.0, 20.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 10.0, 10.0, 20.0, 20.0]
+var no_quads = make_array(0, 0.0)
+var pixels_gl = vk_draw_quads_glyphs(vk, 100, 50, 0.0, 0.0, 0.0, no_quads, 0, glyph, 1, atlas, 8, 8)
+check(len(pixels_gl) == 5000, "glyph clip render size")
+var (gr, gg, gb) = px(pixels_gl, 100, 20, 20)
+check(gr == 255 and gg == 255, "glyph clip inside pixel coloured")
+var (hr, hg, hb) = px(pixels_gl, 100, 40, 20)
+check(hr == 0 and hg == 0, "glyph clip outside pixel stays background")
+
+// radial: white centre -> black edge
+var inst_r = [10.0, 5.0, 40.0, 40.0, 1.0, 1.0, 1.0, 1.0, 0.0, 4.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_r = vk_draw_quads(vk, 100, 50, 0.0, 0.0, 0.0, inst_r, 1)
+var (rcr, rcg, rcb) = px(pixels_r, 100, 30, 25)
+var (rkr, rkg, rkb) = px(pixels_r, 100, 12, 7)
+check(rcr > 200, "radial centre light")
+check(rkr < 80 and rkr < rcr, "radial corner dark")
+
+// dashed: white fill, 3px red dashed ring. Top edge y=11,
+// centre x=40: dash phase mod(local_x,12) <= 7 is on.
+// x=43 -> local 3.5 (on); x=50 -> local 10.5 (gap).
+var inst_d = [10.0, 10.0, 60.0, 24.0, 1.0, 1.0, 1.0, 1.0, 0.0, 5.0, 1.0, 0.0, 0.0, 1.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_d = vk_draw_quads(vk, 100, 50, 0.0, 0.0, 0.0, inst_d, 1)
+var (dtr, dtg, dtb) = px(pixels_d, 100, 43, 11)
+check(dtr > 200 and dtg < 60, "dashed ring red on dash")
+var (dgr, dgg, dgb) = px(pixels_d, 100, 50, 11)
+check(dgr > 200 and dgg > 200, "dashed ring gap shows fill")
+var (dir, dig, dib) = px(pixels_d, 100, 40, 22)
+check(dir == 255 and dig == 255, "dashed interior fill")
+
+// offscreen image: 2x2 RGBA (red, green / blue, white) drawn
+// 40x20 at 10,10 with white tint; centre of top-left quadrant
+// is red, bottom-right is white.
+var img_pixels = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]
+var img_inst = [10.0, 10.0, 40.0, 20.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_i = vk_draw_quads_glyphs_images(vk, 100, 50, 0.0, 0.0, 0.0, no_quads, 0, no_quads, 0, atlas, 8, 8, img_inst, 1, img_pixels, 2, 2)
+check(len(pixels_i) == 5000, "offscreen image render size")
+var (imr, img2, imb) = px(pixels_i, 100, 20, 15)
+check(imr > 200 and img2 < 80 and imb < 80, "offscreen image top-left red")
+var (iwr, iwg, iwb) = px(pixels_i, 100, 40, 25)
+check(iwr > 200 and iwg > 200 and iwb > 200, "offscreen image bottom-right white")
+var (ior, iog, iob) = px(pixels_i, 100, 5, 5)
+check(ior == 0 and iog == 0, "offscreen image outside stays bg")
+
+// liquid metal: chrome base, white tint, seed 1 in params.x,
+// clipped to x 10..70. The flow is not flat: x=15 sits on a
+// bright band, x=35 in a dark trough (same row). x=80 is inside
+// the quad but outside the clip and stays background.
+var inst_m = [10.0, 5.0, 80.0, 40.0, 0.72, 0.74, 0.78, 1.0, 8.0, 6.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 10.0, 5.0, 60.0, 40.0]
+var pixels_m = vk_draw_quads(vk, 100, 50, 0.0, 0.0, 0.0, inst_m, 1)
+var (m1r, m1g, m1b) = px(pixels_m, 100, 15, 25)
+var (m2r, m2g, m2b) = px(pixels_m, 100, 35, 25)
+check(m1r > m2r + 60, "metal flow not flat: bright band vs trough")
+check(m2r < 90, "metal trough dark")
+var (m3r, m3g, m3b) = px(pixels_m, 100, 80, 25)
+check(m3r == 0 and m3g == 0 and m3b == 0, "metal outside clip stays background")
+
+// exact sRGB decode: a dark solid (18,19,21) on black must
+// roundtrip through the sRGB attachment within +-1 (the old
+// pow(c, 2.2) decode read 18 back as 10).
+var inst_dark = [10.0, 10.0, 40.0, 20.0, 0.070588, 0.07451, 0.082353, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_dark = vk_draw_quads(vk, 100, 50, 0.0, 0.0, 0.0, inst_dark, 1)
+var (dkr, dkg, dkb) = px(pixels_dark, 100, 30, 20)
+check(dkr >= 17 and dkr <= 19, "dark colour R roundtrips")
+check(dkg >= 18 and dkg <= 20, "dark colour G roundtrips")
+check(dkb >= 20 and dkb <= 22, "dark colour B roundtrips")
+
+// NOTE: tuple destructure bindings past this point hit
+// VLE3301 unknown-name in this long file (compiler limit,
+// recorded in backend-gaps.md); .0/.1/.2 access is used.
+// rounded clip (phase 11): blue quad clipped to a 40x40 rect
+// at 10,10 with clip radius 16 in params.w. Corner pixel of
+// the clip rect is clipped away, top-edge centre and centre
+// stay blue. Same quad with clip radius 0 keeps the corner.
+var inst_rc = [0.0, 0.0, 100.0, 50.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 16.0, 10.0, 5.0, 40.0, 40.0]
+var pixels_rc = vk_draw_quads(vk, 100, 50, 0.0, 0.0, 0.0, inst_rc, 1)
+var _t_rcr2 = px(pixels_rc, 100, 11, 6)
+var rcr2 = _t_rcr2.0
+var rcg2 = _t_rcr2.1
+var rcb2 = _t_rcr2.2
+check(rcb2 == 0, "rounded clip corner clipped")
+var _t_rer = px(pixels_rc, 100, 30, 6)
+var rer = _t_rer.0
+var reg = _t_rer.1
+var reb = _t_rer.2
+check(reb == 255, "rounded clip top edge kept")
+var _t_rmr = px(pixels_rc, 100, 30, 25)
+var rmr = _t_rmr.0
+var rmg = _t_rmr.1
+var rmb = _t_rmr.2
+check(rmb == 255, "rounded clip centre kept")
+var inst_rc0 = [0.0, 0.0, 100.0, 50.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0, 5.0, 40.0, 40.0]
+var pixels_rc0 = vk_draw_quads(vk, 100, 50, 0.0, 0.0, 0.0, inst_rc0, 1)
+var _t_r0r = px(pixels_rc0, 100, 11, 6)
+var r0r = _t_r0r.0
+var r0g = _t_r0r.1
+var r0b = _t_r0r.2
+check(r0b == 255, "rect clip corner kept at radius 0")
+
+// triangle lane (phase 11): one red triangle, inside pixel
+// red, outside stays background. Vertices are producer-
+// expanded with edge distances (tri_lane_expand, 13 floats
+// per vertex) for analytic AA.
+var tri = tri_lane_expand(10.0, 40.0, 50.0, 5.0, 90.0, 40.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+var pixels_tri = vk_draw_tris(vk, 100, 50, 0.0, 0.0, 0.0, tri, 3)
+check(len(pixels_tri) == 5000, "tri render size")
+var _t_tir = px(pixels_tri, 100, 50, 30)
+var tir = _t_tir.0
+var tig = _t_tir.1
+var tib = _t_tir.2
+check(tir == 255 and tig == 0, "tri inside red")
+var _t_tor = px(pixels_tri, 100, 12, 8)
+var tor = _t_tor.0
+var tog = _t_tor.1
+var tob = _t_tor.2
+check(tor == 0, "tri outside stays background")
+
+// backdrop blur glass (phase 11): 8px black/white checkerboard
+// backdrop, glass pane 32,8 64x48 radius 8. Outside the pane
+// the checker contrast is full (0 vs 255); inside, blur radius
+// 12 collapses it; radius 6 keeps more contrast than radius 12
+// (monotonic). Tint strength 0 so only blur acts.
+var checker = make_array(0, 0.0)
+var cy = 0
+while cy < 8:
+    var cx = 0
+    while cx < 16:
+        var cell = 0.0
+        if (cx + cy) % 2 == 0:
+            cell = 1.0
+        var vals = [float(cx * 8), float(cy * 8), 8.0, 8.0, cell, cell, cell, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        var vi = 0
+        while vi < 22:
+            var vv = vals[vi]
+            push(checker, vv)
+            vi = vi + 1
+        cx = cx + 1
+    cy = cy + 1
+var no_glyphs = make_array(0, 0.0)
+var no_atlas = make_array(0, 0)
+var glass12 = glass_instance(32.0, 8.0, 64.0, 48.0, 8.0, 1.0, 12.0, 1.0, 1.0, 1.0, 0.0)
+var pixels_glass = vk_draw_glass(vk, 128, 64, 0.0, 0.0, 0.0, checker, 128, no_glyphs, 0, no_atlas, 0, 0, glass12, 1, no_quads, 0, no_glyphs, 0, no_quads, 0)
+check(len(pixels_glass) == 8192, "glass render size")
+// outside pane: cell centres (4,4) white, (12,4) black
+var _t_owr = px(pixels_glass, 128, 4, 4)
+var owr = _t_owr.0
+var owg = _t_owr.1
+var owb = _t_owr.2
+var _t_obr = px(pixels_glass, 128, 12, 4)
+var obr = _t_obr.0
+var obg = _t_obr.1
+var obb = _t_obr.2
+check(owr == 255 and obr == 0, "glass outside checker sharp")
+// inside pane: cell centres (60,28) and (68,28) opposite cells
+var _t_gwr = px(pixels_glass, 128, 60, 28)
+var gwr = _t_gwr.0
+var gwg = _t_gwr.1
+var gwb = _t_gwr.2
+var _t_ibr = px(pixels_glass, 128, 68, 28)
+var ibr = _t_ibr.0
+var ibg = _t_ibr.1
+var ibb = _t_ibr.2
+var contrast12 = gwr - ibr
+if contrast12 < 0:
+    contrast12 = 0 - contrast12
+check(contrast12 < 60, "glass inside checker blurred flat")
+check(gwr > 60 and gwr < 220, "glass inside mid grey, not sharp cell")
+var glass2 = glass_instance(32.0, 8.0, 64.0, 48.0, 8.0, 1.0, 6.0, 1.0, 1.0, 1.0, 0.0)
+var pixels_glass2 = vk_draw_glass(vk, 128, 64, 0.0, 0.0, 0.0, checker, 128, no_glyphs, 0, no_atlas, 0, 0, glass2, 1, no_quads, 0, no_glyphs, 0, no_quads, 0)
+var _t_jwr = px(pixels_glass2, 128, 60, 28)
+var jwr = _t_jwr.0
+var jwg = _t_jwr.1
+var jwb = _t_jwr.2
+var _t_jbr = px(pixels_glass2, 128, 68, 28)
+var jbr = _t_jbr.0
+var jbg = _t_jbr.1
+var jbb = _t_jbr.2
+var contrast2 = jwr - jbr
+if contrast2 < 0:
+    contrast2 = 0 - contrast2
+check(contrast2 > contrast12, "glass blur radius monotonic")
+println("glass contrast r6=" + str(contrast2) + " r12=" + str(contrast12) + " inside=" + str(gwr) + "/" + str(ibr))
+
+// lit card (mode 8): card 140,110 120x80 radius 12, face grey
+// 0.35, warm light (1, 0.85, 0.6) at offset (180, 0) from the
+// centre (light on the right), intensity 1.6 in color2.a = 0.8,
+// elevation 10 in params.z, so pad = 24 + 60 = 84 and the rect
+// is expanded to 56,26 288x248. params.w (clip radius) is 0.
+var inst_lit = [56.0, 26.0, 288.0, 248.0, 0.35, 0.35, 0.35, 1.0, 12.0, 8.0, 1.0, 0.85, 0.6, 0.8, 180.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_lit = vk_draw_quads(vk, 400, 300, 0.0, 0.0, 0.0, inst_lit, 1)
+check(len(pixels_lit) == 120000, "lit render size")
+// rim: right edge faces the light, left edge faces away
+var _t_lrr = px(pixels_lit, 400, 258, 150)
+var lrr = _t_lrr.0
+var _t_llr = px(pixels_lit, 400, 142, 150)
+var llr = _t_llr.0
+check(lrr > llr + 80, "lit right rim brighter than left rim")
+println("lit rim right=" + str(lrr) + " left=" + str(llr))
+// glow: monotonic falloff up the ray away from the card top
+// edge (y 100 -> 80 -> 60 at centre x), all above background
+var _t_lg1 = px(pixels_lit, 400, 200, 100)
+var lg1 = _t_lg1.0
+var _t_lg2 = px(pixels_lit, 400, 200, 80)
+var lg2 = _t_lg2.0
+var _t_lg3 = px(pixels_lit, 400, 200, 60)
+var lg3 = _t_lg3.0
+var _t_lfar = px(pixels_lit, 400, 5, 5)
+var lfar = _t_lfar.0
+check(lg1 > lg2 and lg2 > lg3, "lit glow falls off away from card")
+check(lg3 > lfar + 5, "lit glow above far background")
+println("lit glow y100/80/60=" + str(lg1) + "/" + str(lg2) + "/" + str(lg3))
+// shadow: same card over white; light on the right casts the
+// shadow left/down, so the pixel just left of the card low
+// down is darker than the far field
+var pixels_lit_w = vk_draw_quads(vk, 400, 300, 1.0, 1.0, 1.0, inst_lit, 1)
+var _t_lsh = px(pixels_lit_w, 400, 132, 185)
+var lsh = _t_lsh.0
+var _t_lfw = px(pixels_lit_w, 400, 395, 295)
+var lfw = _t_lfw.0
+check(lfw == 255, "lit shadow far field white")
+println("lit shadow=" + str(lsh) + " far=" + str(lfw))
+check(lsh < lfw - 15, "lit shadow darkens opposite side")
+// intensity 0 (color2.a = 0) degenerates to a plain card:
+// face pixels equal a mode-0 fill of the same card, and the
+// shadow/glow pixels stay background
+var inst_lit0 = [56.0, 26.0, 288.0, 248.0, 0.35, 0.35, 0.35, 1.0, 12.0, 8.0, 1.0, 0.85, 0.6, 0.0, 180.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_lit0 = vk_draw_quads(vk, 400, 300, 0.0, 0.0, 0.0, inst_lit0, 1)
+var inst_plain = [140.0, 110.0, 120.0, 80.0, 0.35, 0.35, 0.35, 1.0, 12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_plain = vk_draw_quads(vk, 400, 300, 0.0, 0.0, 0.0, inst_plain, 1)
+var _t_l0c = px(pixels_lit0, 400, 200, 150)
+var l0c = _t_l0c.0
+var _t_lpc = px(pixels_plain, 400, 200, 150)
+var lpc = _t_lpc.0
+check(l0c == lpc, "lit intensity 0 centre equals plain fill")
+var _t_l0e = px(pixels_lit0, 400, 258, 150)
+var l0e = _t_l0e.0
+var _t_lpe = px(pixels_plain, 400, 258, 150)
+var lpe = _t_lpe.0
+var l0ediff = l0e - lpe
+if l0ediff < 0:
+    l0ediff = 0 - l0ediff
+check(l0ediff <= 1, "lit intensity 0 edge equals plain fill")
+var _t_l0o = px(pixels_lit0, 400, 132, 185)
+var l0o = _t_l0o.0
+var _t_l0g = px(pixels_lit0, 400, 270, 150)
+var l0g = _t_l0g.0
+check(l0o == 0 and l0g == 0, "lit intensity 0 no shadow or glow")
+
+// ordered segments: quad A (red) + opaque white glyph, boundary,
+// quad B (blue) covering both. Segmented draw ends blue (the
+// dialog-cover fix); the same lanes unsegmented end white
+// (glyph lane over quad lane, the old order).
+dfn seg_quad_inst(r: Float, g: Float, b: Float) -> [Float]:
+    return [10.0, 10.0, 40.0, 20.0, r, g, b, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+var seg_quads = seg_quad_inst(1.0, 0.0, 0.0)
+var seg_quad_b = seg_quad_inst(0.0, 0.0, 1.0)
+var seg_j = 0
+while seg_j < 22:
+    var seg_v = seg_quad_b[seg_j]
+    push(seg_quads, seg_v)
+    seg_j = seg_j + 1
+var seg_glyph = [10.0, 10.0, 40.0, 20.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_unseg = vk_draw_quads_glyphs(vk, 100, 50, 0.0, 0.0, 0.0, seg_quads, 2, seg_glyph, 1, atlas, 8, 8)
+var (ur, ug, ub) = px(pixels_unseg, 100, 30, 20)
+check(ur == 255 and ug == 255 and ub == 255, "unsegmented: glyph over later quad")
+var pixels_seg = vk_draw_quads_glyphs_segmented(vk, 100, 50, 0.0, 0.0, 0.0, seg_quads, 2, seg_glyph, 1, atlas, 8, 8, [1], [1], 1)
+var (sr2, sg2, sb2) = px(pixels_seg, 100, 30, 20)
+check(sb2 == 255 and sr2 == 0 and sg2 == 0, "segmented: later quad covers earlier glyph")
+// remainder glyphs (after the last boundary) still draw over
+// the segment quads: boundary after quad A only, glyph in the
+// remainder over quad B
+var pixels_seg2 = vk_draw_quads_glyphs_segmented(vk, 100, 50, 0.0, 0.0, 0.0, seg_quads, 2, seg_glyph, 1, atlas, 8, 8, [1], [0], 1)
+var (wr, wg, wb) = px(pixels_seg2, 100, 30, 20)
+check(wr == 255 and wg == 255 and wb == 255, "segmented: remainder glyph over quad")
+// invalid boundaries fail closed: quad end past the lane, and
+// non-monotonic glyph ends
+var pixels_bad = vk_draw_quads_glyphs_segmented(vk, 100, 50, 0.0, 0.0, 0.0, seg_quads, 2, seg_glyph, 1, atlas, 8, 8, [3], [1], 1)
+check(len(pixels_bad) == 0 and vk.last_error == ERR_INVALID_DESC, "segmented: out-of-range boundary refused")
+var pixels_bad2 = vk_draw_quads_glyphs_segmented(vk, 100, 50, 0.0, 0.0, 0.0, seg_quads, 2, seg_glyph, 1, atlas, 8, 8, [1, 2], [1, 0], 2)
+check(len(pixels_bad2) == 0 and vk.last_error == ERR_INVALID_DESC, "segmented: non-monotonic boundary refused")
+
+// segmented triangles: white tri over quad A, boundary, quad B
+// (blue) covers both, exactly as it covers glyphs; the same tri
+// in the remainder (tri end 0 at the boundary) draws over quad
+// B. Unsegmented lanes_ex keeps tris last, over the image lane;
+// segmented, the image lane still draws last over the tris.
+var seg_tri = tri_lane_expand(10.0, 30.0, 30.0, 5.0, 50.0, 30.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+var pixels_segtri = vk_draw_lanes_segmented(vk, 100, 50, 0.0, 0.0, 0.0, seg_quads, 2, no_quads, 0, atlas, 8, 8, no_quads, 0, no_atlas, 0, 0, 0, seg_tri, 3, [1], [0], [3], 1)
+var (str2, stg2, stb2) = px(pixels_segtri, 100, 30, 20)
+check(stb2 == 255 and str2 == 0 and stg2 == 0, "segmented: later quad covers earlier tri")
+var pixels_segtri2 = vk_draw_lanes_segmented(vk, 100, 50, 0.0, 0.0, 0.0, seg_quads, 2, no_quads, 0, atlas, 8, 8, no_quads, 0, no_atlas, 0, 0, 0, seg_tri, 3, [1], [0], [0], 1)
+var (str3, stg3, stb3) = px(pixels_segtri2, 100, 30, 20)
+check(str3 == 255 and stg3 == 255 and stb3 == 255, "segmented: remainder tri over quad")
+var red_img = [255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255]
+var pixels_trilast = vk_draw_lanes_ex(vk, 100, 50, 0.0, 0.0, 0.0, no_quads, 0, no_quads, 0, atlas, 8, 8, img_inst, 1, red_img, 2, 2, 0, seg_tri, 3)
+var (tlr, tlg, tlb) = px(pixels_trilast, 100, 25, 15)
+check(tlr == 255 and tlg == 255 and tlb == 255, "unsegmented: tri last over image")
+var pixels_segimg = vk_draw_lanes_segmented(vk, 100, 50, 0.0, 0.0, 0.0, no_quads, 0, no_quads, 0, atlas, 8, 8, img_inst, 1, red_img, 2, 2, 0, seg_tri, 3, [0], [0], [3], 1)
+var (sir, sig, sib) = px(pixels_segimg, 100, 25, 15)
+check(sir == 255 and sig == 0 and sib == 0, "segmented: image last over tri")
+var pixels_badtri = vk_draw_lanes_segmented(vk, 100, 50, 0.0, 0.0, 0.0, seg_quads, 2, no_quads, 0, atlas, 8, 8, no_quads, 0, no_atlas, 0, 0, 0, seg_tri, 3, [1], [0], [6], 1)
+check(len(pixels_badtri) == 0 and vk.last_error == ERR_INVALID_DESC, "segmented: tri end past lane refused")
+
+// ---- analytic AA: linear coverage, 1px expansion ----
+// Fractional quad edge: white rect x 10.75..30.75, y 10.25..
+// 30.25 on black. Linear coverage gives cov 0.25 at x=10
+// (centre 0.25px outside), 0.75 at x=30, and the row sum is
+// exactly the rect width; the old smoothstep + 0.75 floor
+// read ~0.07 / ~0.93 and summed short. The x=9 / x=31 pixels
+// are inside the expanded raster area at cov 0.
+var inst_frac = [10.75, 10.25, 20.0, 20.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_frac = vk_draw_quads(vk, 100, 50, 0.0, 0.0, 0.0, inst_frac, 1)
+var _t_f10 = px(pixels_frac, 100, 10, 20)
+var f10 = cov_of(_t_f10.0)
+var _t_f30 = px(pixels_frac, 100, 30, 20)
+var f30 = cov_of(_t_f30.0)
+var _t_f9 = px(pixels_frac, 100, 9, 20)
+var _t_f31 = px(pixels_frac, 100, 31, 20)
+check(f10 > 0.18 and f10 < 0.32, "fractional left edge cov 0.25")
+check(f30 > 0.68 and f30 < 0.82, "fractional right edge cov 0.75")
+check(_t_f9.0 == 0 and _t_f31.0 == 0, "expanded fringe reaches cov 0")
+var frac_sum = row_cov_sum(pixels_frac, 100, 20, 5, 36)
+check(frac_sum > 19.85 and frac_sum < 20.15, "fractional row coverage sum = width")
+println("frac cov x10=" + str(f10) + " x30=" + str(f30) + " sum=" + str(frac_sum))
+// fractional top/bottom edges: column sum is the rect height
+var col_sum = 0.0
+var col_y = 5
+while col_y < 36:
+    var _t_col = px(pixels_frac, 100, 20, col_y)
+    col_sum = col_sum + cov_of(_t_col.0)
+    col_y = col_y + 1
+check(col_sum > 19.85 and col_sum < 20.15, "fractional column coverage sum = height")
+
+// Fractional clip edge: full-frame white quad clipped to
+// x 10.75..30.75 (clip radius 0). SDF clip coverage gives
+// the same 0.25 / 0.75 ramp and exact sum; the old hard
+// pixel-centre clip read 0 / 1.
+var inst_fclip = [0.0, 0.0, 100.0, 50.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.75, 10.0, 20.0, 20.0]
+var pixels_fclip = vk_draw_quads(vk, 100, 50, 0.0, 0.0, 0.0, inst_fclip, 1)
+var _t_c10 = px(pixels_fclip, 100, 10, 20)
+var c10 = cov_of(_t_c10.0)
+var _t_c30 = px(pixels_fclip, 100, 30, 20)
+var c30 = cov_of(_t_c30.0)
+check(c10 > 0.18 and c10 < 0.32, "fractional clip left cov 0.25")
+check(c30 > 0.68 and c30 < 0.82, "fractional clip right cov 0.75")
+var fclip_sum = row_cov_sum(pixels_fclip, 100, 20, 5, 36)
+check(fclip_sum > 19.85 and fclip_sum < 20.15, "fractional clip coverage sum = clip width")
+
+// Ring inner edge: white fill, 3px red ring, rect x 10.75...
+// Inner boundary at x=13.75, so x=13 is 75% ring and x=14
+// is plain fill. Since phase 28 the ring composites over
+// the fill in premultiplied LINEAR space (like coverage),
+// so G = encode(0.25) ~ 137; the old sRGB mix read ~64
+// (and the smoothstep ring before that ~19).
+var inst_ring = [10.75, 10.0, 40.0, 20.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_ring = vk_draw_quads(vk, 100, 50, 0.0, 0.0, 0.0, inst_ring, 1)
+var _t_r13 = px(pixels_ring, 100, 13, 20)
+var _t_r14 = px(pixels_ring, 100, 14, 20)
+check(_t_r13.1 > 125 and _t_r13.1 < 150, "ring inner edge linear composite 75%")
+check(_t_r14.1 == 255, "ring inner fill plain")
+println("ring G x13=" + str(_t_r13.1) + " x14=" + str(_t_r14.1))
+
+// Diagonal ramp: white circle (40x40 quad, radius 20, centre
+// 40,25). Row y=39 crosses the edge at x=53.77 on a diagonal,
+// so coverage ramps 1 -> ~0.64 -> ~0.14 -> 0 over x=52..55
+// (fwidth widens the ramp), and the row sum is the chord
+// length 27.55. Total coverage is the circle area.
+var inst_circ = [20.0, 5.0, 40.0, 40.0, 1.0, 1.0, 1.0, 1.0, 20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_circ = vk_draw_quads(vk, 100, 50, 0.0, 0.0, 0.0, inst_circ, 1)
+var _t_d52 = px(pixels_circ, 100, 52, 39)
+var _t_d53 = px(pixels_circ, 100, 53, 39)
+var _t_d54 = px(pixels_circ, 100, 54, 39)
+var _t_d55 = px(pixels_circ, 100, 55, 39)
+var d53 = cov_of(_t_d53.0)
+var d54 = cov_of(_t_d54.0)
+check(_t_d52.0 == 255 and _t_d55.0 == 0, "diagonal ramp ends full/empty")
+check(d53 > 0.5 and d53 < 0.78, "diagonal ramp mid cov")
+check(d54 > 0.04 and d54 < 0.26, "diagonal ramp fringe cov")
+var chord_sum = row_cov_sum(pixels_circ, 100, 39, 10, 70)
+check(chord_sum > 26.8 and chord_sum < 28.3, "diagonal row coverage sum = chord")
+var area_sum = 0.0
+var area_i = 0
+while area_i < len(pixels_circ):
+    area_sum = area_sum + cov_of(pixels_circ[area_i] & 255)
+    area_i = area_i + 1
+check(area_sum > 1230.0 and area_sum < 1285.0, "circle coverage sum = area")
+println("diag cov x53=" + str(d53) + " x54=" + str(d54) + " chord=" + str(chord_sum) + " area=" + str(area_sum))
+
+// Triangle AA: fractional vertical edge x=10.75 (apex right)
+// gives cov 0.25 at x=10 and a row sum equal to the triangle
+// width at that row; the diagonal hypotenuse of a right
+// triangle gives an intermediate cov pixel where the old
+// hard lane read full.
+var tri_frac = tri_lane_expand(10.75, 10.0, 10.75, 40.0, 50.0, 25.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+var pixels_tfrac = vk_draw_tris(vk, 100, 50, 0.0, 0.0, 0.0, tri_frac, 3)
+var _t_tf10 = px(pixels_tfrac, 100, 10, 25)
+var tf10 = cov_of(_t_tf10.0)
+check(tf10 > 0.18 and tf10 < 0.32, "tri fractional edge cov 0.25")
+var tfrac_sum = row_cov_sum(pixels_tfrac, 100, 25, 5, 56)
+check(tfrac_sum > 37.5 and tfrac_sum < 38.4, "tri row coverage sum = width at row")
+println("tri frac cov x10=" + str(tf10) + " sum=" + str(tfrac_sum))
+var tri_diag = tri_lane_expand(10.0, 40.0, 90.0, 40.0, 90.0, 5.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+var pixels_tdiag = vk_draw_tris(vk, 100, 50, 0.0, 0.0, 0.0, tri_diag, 3)
+var _t_td22 = px(pixels_tdiag, 100, 50, 22)
+var td22 = cov_of(_t_td22.0)
+var _t_td21 = px(pixels_tdiag, 100, 50, 21)
+var _t_td23 = px(pixels_tdiag, 100, 50, 23)
+check(td22 > 0.5 and td22 < 0.82, "tri diagonal edge intermediate cov")
+check(_t_td21.0 == 0 and _t_td23.0 == 255, "tri diagonal ramp ends empty/full")
+println("tri diag cov y22=" + str(td22))
+
+// ---- phase 20: cast shadow occlusion (mode 9) ----
+// Caster card 140,110 120x80 r12, reach 80 (rect expanded),
+// light 180px right of the caster centre, softness 12, black
+// strength 0.6 over white. Shadow falls left of the card:
+// dark at the contact edge, fading far left, nothing on the
+// light side, nothing inside the caster (masked).
+var inst_cast = [60.0, 30.0, 280.0, 240.0, 0.0, 0.0, 0.0, 0.6, 12.0, 9.0, 0.15625, 0.0, 0.0, 1.0, 180.0, 0.0, 12.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_cast = vk_draw_quads(vk, 400, 300, 1.0, 1.0, 1.0, inst_cast, 1)
+check(len(pixels_cast) == 120000, "cast shadow render size")
+var _t_cast_near = px(pixels_cast, 400, 128, 150)
+var _t_cast_far = px(pixels_cast, 400, 68, 150)
+var _t_cast_light = px(pixels_cast, 400, 285, 150)
+var _t_cast_in = px(pixels_cast, 400, 200, 150)
+var _t_cast_diag = px(pixels_cast, 400, 90, 52)
+check(_t_cast_near.0 < 185, "cast shadow dark at contact edge")
+check(_t_cast_far.0 > _t_cast_near.0 + 25, "cast shadow fades with distance")
+check(_t_cast_light.0 == 255, "cast shadow none on light side")
+check(_t_cast_in.0 == 255, "cast shadow masked inside caster")
+check(_t_cast_diag.0 > _t_cast_near.0 + 15, "cast shadow penumbra softens off-axis")
+println("cast near=" + str(_t_cast_near.0) + " far=" + str(_t_cast_far.0) + " diag=" + str(_t_cast_diag.0))
+
+// ---- phase 20 FX fills (modes 10-14) ----
+// Grain gradient: flat mid-grey endpoints, amount 0.4: the
+// row must show real per-pixel grain spread; amount 0 is the
+// plain gradient exactly.
+var inst_grain = [10.0, 10.0, 100.0, 100.0, 0.5, 0.5, 0.5, 1.0, 0.0, 10.0, 0.5, 0.5, 0.5, 1.0, 0.4, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_grain = vk_draw_quads(vk, 140, 140, 0.0, 0.0, 0.0, inst_grain, 1)
+var grain_min = 255
+var grain_max = 0
+var gx = 12
+while gx < 108:
+    var _t_grain = px(pixels_grain, 140, gx, 60)
+    if _t_grain.0 < grain_min:
+        grain_min = _t_grain.0
+    if _t_grain.0 > grain_max:
+        grain_max = _t_grain.0
+    gx = gx + 1
+check(grain_max - grain_min > 60, "grain gradient shows film grain spread")
+var inst_grain0 = [10.0, 10.0, 100.0, 100.0, 0.5, 0.5, 0.5, 1.0, 0.0, 10.0, 0.5, 0.5, 0.5, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_grain0 = vk_draw_quads(vk, 140, 140, 0.0, 0.0, 0.0, inst_grain0, 1)
+var _t_grain0 = px(pixels_grain0, 140, 60, 60)
+check(_t_grain0.0 > 124 and _t_grain0.0 < 132, "grain amount 0 is plain gradient")
+println("grain spread=" + str(grain_min) + ".." + str(grain_max))
+
+// Dither gradient: black top -> white bottom, cell 2. Top
+// band black, bottom band white, middle band a Bayer mix of
+// both (not a smooth grey).
+var inst_dither = [10.0, 10.0, 100.0, 100.0, 0.0, 0.0, 0.0, 1.0, 0.0, 11.0, 1.0, 1.0, 1.0, 1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_dither = vk_draw_quads(vk, 140, 140, 0.0, 0.0, 0.0, inst_dither, 1)
+var _t_dith_top = px(pixels_dither, 140, 60, 14)
+var _t_dith_bot = px(pixels_dither, 140, 60, 106)
+check(_t_dith_top.0 < 30, "dither top band dark")
+check(_t_dith_bot.0 > 225, "dither bottom band light")
+var dith_dark = 0
+var dith_light = 0
+var dx2 = 12
+while dx2 < 108:
+    var _t_dith = px(pixels_dither, 140, dx2, 60)
+    if _t_dith.0 < 50:
+        dith_dark = dith_dark + 1
+    if _t_dith.0 > 205:
+        dith_light = dith_light + 1
+    dx2 = dx2 + 1
+check(dith_dark > 8 and dith_light > 8, "dither middle band mixes both colours")
+println("dither mid dark=" + str(dith_dark) + " light=" + str(dith_light))
+
+// Mesh gradient: red/blue points; corners differ, centre is
+// a blend of both hues, field is not flat.
+var inst_mesh = [10.0, 10.0, 160.0, 120.0, 0.9, 0.2, 0.3, 1.0, 16.0, 12.0, 0.2, 0.4, 0.95, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_mesh = vk_draw_quads(vk, 200, 160, 0.0, 0.0, 0.0, inst_mesh, 1)
+var _t_mesh_tl = px(pixels_mesh, 200, 30, 30)
+var _t_mesh_br = px(pixels_mesh, 200, 150, 110)
+var _t_mesh_c = px(pixels_mesh, 200, 90, 70)
+var mesh_diff = _t_mesh_tl.0 - _t_mesh_br.0
+if mesh_diff < 0:
+    mesh_diff = 0 - mesh_diff
+check(mesh_diff > 40, "mesh gradient corners differ")
+check(_t_mesh_c.0 > 30 and _t_mesh_c.2 > 30, "mesh gradient centre blends hues")
+println("mesh tl=" + str(_t_mesh_tl.0) + "," + str(_t_mesh_tl.2) + " br=" + str(_t_mesh_br.0) + "," + str(_t_mesh_br.2) + " c=" + str(_t_mesh_c.0) + "," + str(_t_mesh_c.2))
+
+// Glow: warm edge colour, white core, softness 3 over black.
+// Centre bright, monotonic falloff, rim near black.
+var inst_glow = [100.0, 50.0, 200.0, 200.0, 1.0, 0.7, 0.4, 1.0, 100.0, 13.0, 1.0, 1.0, 1.0, 1.0, 3.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_glow = vk_draw_quads(vk, 400, 300, 0.0, 0.0, 0.0, inst_glow, 1)
+var _t_glow_c = px(pixels_glow, 400, 200, 150)
+var _t_glow_m = px(pixels_glow, 400, 250, 150)
+var _t_glow_e = px(pixels_glow, 400, 292, 150)
+check(_t_glow_c.0 > 220, "glow centre bright")
+check(_t_glow_c.0 > _t_glow_m.0 and _t_glow_m.0 > _t_glow_e.0, "glow falls off monotonically")
+check(_t_glow_e.0 < 80, "glow rim dim")
+println("glow c/m/e=" + str(_t_glow_c.0) + "/" + str(_t_glow_m.0) + "/" + str(_t_glow_e.0))
+
+// Fluted glass: dark blue gradient, rib 16 strength 1: the
+// row shows rib shading spread; strength 0 is flat.
+var inst_fluted = [10.0, 10.0, 160.0, 100.0, 0.15, 0.25, 0.55, 1.0, 12.0, 14.0, 0.1, 0.15, 0.35, 1.0, 16.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_fluted = vk_draw_quads(vk, 200, 140, 0.0, 0.0, 0.0, inst_fluted, 1)
+var fluted_min = 255
+var fluted_max = 0
+var fx2 = 14
+while fx2 < 166:
+    var _t_fluted = px(pixels_fluted, 200, fx2, 60)
+    if _t_fluted.2 < fluted_min:
+        fluted_min = _t_fluted.2
+    if _t_fluted.2 > fluted_max:
+        fluted_max = _t_fluted.2
+    fx2 = fx2 + 1
+check(fluted_max - fluted_min > 30, "fluted glass ribs shade the row")
+var inst_fluted0 = [10.0, 10.0, 160.0, 100.0, 0.15, 0.25, 0.55, 1.0, 12.0, 14.0, 0.1, 0.15, 0.35, 1.0, 16.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_fluted0 = vk_draw_quads(vk, 200, 140, 0.0, 0.0, 0.0, inst_fluted0, 1)
+var _t_fluted0a = px(pixels_fluted0, 200, 30, 60)
+var _t_fluted0b = px(pixels_fluted0, 200, 90, 60)
+var fluted0_diff = _t_fluted0a.2 - _t_fluted0b.2
+if fluted0_diff < 0:
+    fluted0_diff = 0 - fluted0_diff
+check(fluted0_diff <= 2, "fluted strength 0 is flat gradient")
+println("fluted spread=" + str(fluted_min) + ".." + str(fluted_max))
+
+// Phase 28 light-theme border: white fill, 1px black border
+// at alpha 26/255, fractional top edge y=10.25 over backdrop
+// 240. The border composites OVER the fill (premultiplied
+// linear), so the transition is monotonic 240 -> 242 (cov
+// 0.75, ring 1) -> 252 (ring 0.25) -> 255. The old
+// mix(fill, border, ring) interpolated alpha and read
+// 232 / 204 here -- the dark fringe in light goldens.
+var inst_lb = [10.25, 10.25, 60.0, 24.0, 1.0, 1.0, 1.0, 1.0, 8.0, 1.0, 0.0, 0.0, 0.0, 0.10196, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_lb = vk_draw_quads(vk, 100, 50, 0.941176, 0.941176, 0.941176, inst_lb, 1)
+var _t_lb_edge = px(pixels_lb, 100, 40, 10)
+var _t_lb_ring = px(pixels_lb, 100, 40, 11)
+var _t_lb_in = px(pixels_lb, 100, 40, 12)
+var _t_lb_bg = px(pixels_lb, 100, 40, 9)
+check(_t_lb_bg.0 >= 238 and _t_lb_bg.0 <= 242, "light border backdrop 240")
+check(_t_lb_edge.0 >= 240, "light border fractional edge >= 240 not fringe")
+check(_t_lb_ring.0 >= 248, "light border ring transition >= 248")
+check(_t_lb_in.0 == 255, "light border interior white")
+check(_t_lb_edge.0 <= _t_lb_ring.0 and _t_lb_ring.0 <= _t_lb_in.0, "light border transition monotonic")
+println("light border bg/edge/ring/in=" + str(_t_lb_bg.0) + "/" + str(_t_lb_edge.0) + "/" + str(_t_lb_ring.0) + "/" + str(_t_lb_in.0))
+
+// Same for the dashed ring (mode 5, dash on at x=40).
+var inst_ld = [10.25, 10.25, 60.0, 24.0, 1.0, 1.0, 1.0, 1.0, 8.0, 5.0, 0.0, 0.0, 0.0, 0.10196, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_ld = vk_draw_quads(vk, 100, 50, 0.941176, 0.941176, 0.941176, inst_ld, 1)
+var _t_ld_edge = px(pixels_ld, 100, 40, 10)
+var _t_ld_ring = px(pixels_ld, 100, 40, 11)
+check(_t_ld_edge.0 >= 240 and _t_ld_ring.0 >= 248, "light dashed border no fringe")
+println("light dashed edge/ring=" + str(_t_ld_edge.0) + "/" + str(_t_ld_ring.0))
+
+// Phase 28 glyph contrast: 50% coverage black text on white
+// darkens from 187 (raw linear blend) to ~151 by the
+// a*(k+1)/(a*k+1) curve with k=1.2; white text on black is
+// unchanged (~188, k=0) so the dark theme does not move.
+var atlas_half = make_array(64, 128)
+var glyph_dark = [10.0, 10.0, 40.0, 20.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_gd = vk_draw_quads_glyphs(vk, 100, 50, 1.0, 1.0, 1.0, no_quads, 0, glyph_dark, 1, atlas_half, 8, 8)
+var _t_gd = px(pixels_gd, 100, 30, 20)
+check(_t_gd.0 >= 140 and _t_gd.0 <= 165, "glyph contrast dark-on-light stem darkened")
+var glyph_light = [10.0, 10.0, 40.0, 20.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+var pixels_gl2 = vk_draw_quads_glyphs(vk, 100, 50, 0.0, 0.0, 0.0, no_quads, 0, glyph_light, 1, atlas_half, 8, 8)
+var _t_gl2 = px(pixels_gl2, 100, 30, 20)
+check(_t_gl2.0 >= 180 and _t_gl2.0 <= 196, "glyph contrast light-on-dark unchanged")
+println("glyph contrast dark/light=" + str(_t_gd.0) + "/" + str(_t_gl2.0))
+
+vk_close(vk)
+println("velo-gpu quad modes PASS " + str(passed) + " checks")

@@ -1,5 +1,6 @@
-// Regenerate src/quad_spirv.velo, src/glyph_spirv.velo and
-// src/image_spirv.velo from the quad/glyph/image shader pairs. Pure Velocodex tool; the only external
+// Regenerate src/quad_spirv.velo, src/glyph_spirv.velo,
+// src/image_spirv.velo and src/tri_spirv.velo from the
+// quad/glyph/image/tri shader pairs. Pure Velocodex tool; the only external
 // program is glslangValidator, which compiles GLSL to SPIR-V.
 //
 // Run from the package root or this shaders/ directory:
@@ -36,18 +37,29 @@ dfn pipeline_note(pipe: Str) -> Str:
     var out = sb_new()
     if pipe == "quad":
         sb_append(out, "// SPIR-V words for the instanced rounded-quad pipeline: one\n")
-        sb_append(out, "// instance = rect(x,y,w,h) + color(r,g,b,a) + misc(radius,0),\n")
-        sb_append(out, "// 10 floats, viewport size as push constants.\n")
+        sb_append(out, "// instance = rect(x,y,w,h) + color(r,g,b,a) + misc(radius,mode)\n")
+        sb_append(out, "// + color2(r,g,b,a) + params(border_w,blur,angle,pad)\n")
+        sb_append(out, "// + clip(x,y,w,h), 22 floats, viewport size as push constants.\n")
+        sb_append(out, "// Modes: 0 fill, 1 border,\n")
+        sb_append(out, "// 2 vertical gradient, 3 shadow.\n")
+        return sb_str(out)
+    if pipe == "tri":
+        sb_append(out, "// SPIR-V words for the triangle lane: one vertex =\n")
+        sb_append(out, "// pos(x,y) + color(r,g,b,a) + clip(x,y,w,h)\n")
+        sb_append(out, "// + edge(d0,d1,d2), 13 floats,\n")
+        sb_append(out, "// triangle list, viewport size as push constants.\n")
         return sb_str(out)
     if pipe == "image":
         sb_append(out, "// SPIR-V words for the instanced image pipeline: one\n")
-        sb_append(out, "// instance = rect(x,y,w,h) + uv(u0,v0,u1,v1) + color(r,g,b,a),\n")
-        sb_append(out, "// 12 floats, viewport size as push constants, the RGBA8 sRGB\n")
+        sb_append(out, "// instance = rect(x,y,w,h) + uv(u0,v0,u1,v1) + color(r,g,b,a)\n")
+        sb_append(out, "// + clip(x,y,w,h), 16 floats, viewport size as push constants,\n")
+        sb_append(out, "// the RGBA8 sRGB\n")
         sb_append(out, "// image bound as a combined image sampler at set 0 binding 0.\n")
         return sb_str(out)
     sb_append(out, "// SPIR-V words for the instanced glyph pipeline: one\n")
-    sb_append(out, "// instance = rect(x,y,w,h) + uv(u0,v0,u1,v1) + color(r,g,b,a),\n")
-    sb_append(out, "// 12 floats, viewport size as push constants, the R8 glyph\n")
+    sb_append(out, "// instance = rect(x,y,w,h) + uv(u0,v0,u1,v1) + color(r,g,b,a)\n")
+    sb_append(out, "// + clip(x,y,w,h), 16 floats, viewport size as push constants,\n")
+    sb_append(out, "// the R8 glyph\n")
     sb_append(out, "// atlas bound as a combined image sampler at set 0 binding 0.\n")
     return sb_str(out)
 
@@ -136,9 +148,11 @@ var glslang = find_glslang()
 var quad = generate_pipeline(glslang, root, "quad")
 var glyph = generate_pipeline(glslang, root, "glyph")
 var image = generate_pipeline(glslang, root, "image")
+var tri = generate_pipeline(glslang, root, "tri")
 var quad_path = join_path(root, "src/quad_spirv.velo")
 var glyph_path = join_path(root, "src/glyph_spirv.velo")
 var image_path = join_path(root, "src/image_spirv.velo")
+var tri_path = join_path(root, "src/tri_spirv.velo")
 
 if check_only:
     if not file_exists(quad_path) or read_file(quad_path) != quad:
@@ -147,6 +161,8 @@ if check_only:
         panic("gen_spirv: " + glyph_path + " is stale; run shaders/gen_spirv.velo")
     if not file_exists(image_path) or read_file(image_path) != image:
         panic("gen_spirv: " + image_path + " is stale; run shaders/gen_spirv.velo")
+    if not file_exists(tri_path) or read_file(tri_path) != tri:
+        panic("gen_spirv: " + tri_path + " is stale; run shaders/gen_spirv.velo")
     println("gen_spirv: SPIR-V modules up to date")
 else:
     write_file(quad_path, quad)
@@ -155,3 +171,5 @@ else:
     println("wrote " + glyph_path)
     write_file(image_path, image)
     println("wrote " + image_path)
+    write_file(tri_path, tri)
+    println("wrote " + tri_path)

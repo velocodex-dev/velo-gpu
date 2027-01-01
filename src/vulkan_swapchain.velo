@@ -1,9 +1,10 @@
 // velo-gpu Vulkan swapchain present (VK_KHR_xlib_surface and
 // VK_KHR_wayland_surface): the same flat quad lane as vulkan_quad,
-// plus an optional flat glyph lane sampling an R8 alpha atlas in
-// the same render pass, presented straight to a window through a
-// real swapchain instead of offscreen readback + XPutImage. One
-// instanced quad draw and one instanced glyph draw per frame, FIFO
+// plus an optional flat glyph lane sampling an R8 alpha atlas and
+// the per-vertex triangle lane (vector icons) in the same render
+// pass, presented straight to a window through a real swapchain
+// instead of offscreen readback + XPutImage. Segmented presents
+// interleave quads/glyphs/tris per paint-order boundary. FIFO
 // present mode, acquire/render semaphores and an exact fence per
 // frame. The atlas texture is cached by (width, height, version);
 // callers bump the version whenever the alpha bytes change.
@@ -21,13 +22,30 @@ import "vulkan_quad.velo"
 import "quad_spirv.velo"
 import "glyph_spirv.velo"
 import "image_spirv.velo"
+import "tri_spirv.velo"
 
-const SC_GLYPH_STRIDE_FLOATS = 12
+const SC_GLYPH_STRIDE_FLOATS = 16
+// Triangle lane vertex: pos(x,y) color(r,g,b,a) clip(x,y,w,h)
+// edge(d0,d1,d2), per-vertex triangle list, same shape as the
+// offscreen lane in vulkan_glyph (TRI_LANE_STRIDE_FLOATS = 13).
+const SC_TRI_STRIDE_FLOATS = TRI_LANE_STRIDE_FLOATS
 const VK_SUCCESS = 0
 const VK_SUBOPTIMAL = 1000001003
-const VK_OUT_OF_DATE = 1000001004
+// VK_ERROR_OUT_OF_DATE_KHR is negative (errors are negative,
+// VK_SUBOPTIMAL_KHR below is a positive status). The positive
+// value here made every resize present fail as SubmitFailed
+// with result 4294967296-1000001004 instead of recreating.
+const VK_OUT_OF_DATE = 0 - 1000001004
 const VK_PRESENT_SRC = 1000001002
 const VK_FIFO = 2
+
+// VkResult arrives zero-extended from the FFI return register,
+// so negative errors read as large positives (OUT_OF_DATE as
+// 3294966292); normalize to signed before comparing.
+dfn _sc_result(rc: Int) -> Int:
+    if rc > 2147483647:
+        return rc - 4294967296
+    return rc
 
 struct VkSwapchain:
     gpu: VkGpu
@@ -74,8 +92,19 @@ struct VkSwapchain:
     image_height: Int
     image_version: Int
     image_uploads: Int
+    tri_pipeline: Int
+    tri_vbuffer: Int
+    tri_vb_mem: Int
+    tri_vb_capacity: Int
     acquire_sem: Int
     render_sem: Int
+    render_sems: [Int]
+    retired_sems: [Int]
+    retired_swapchains: [Int]
+    retired_glass_images: [Int]
+    retired_glass_views: [Int]
+    retired_glass_mems: [Int]
+    retired_glass_fbs: [Int]
     fence: Int
     frames_presented: Int
     recreates: Int
@@ -100,6 +129,47 @@ struct VkSwapchain:
     s_viewport: Int
     s_scissor: Int
     scratch: Ptr
+    // True backdrop-blur glass (phase 33, mirror of the D3D12
+    // present): pooled accumulation + snapshot images at
+    // swapchain size, reallocated only on size change. The
+    // frame renders into glass_accum in segment order; at each
+    // pane the pane region (+ blur margin) copies to glass_snap
+    // and the pane draws through the image pipeline glass
+    // branch sampling the snapshot, so nested panes frost what
+    // is actually behind them. glass_rp_clear/glass_rp_load are
+    // the accumulation render passes (clear first, load after
+    // each snapshot copy; same attachment format as the
+    // swapchain pass, so every lane pipeline is compatible).
+    // glass_active reports the last frame used true blur;
+    // glass_fallbacks counts mode-7 fallback frames after a
+    // resource failure at glass_broken_w/h (retried on resize).
+    // usage is the swapchain image usage actually granted
+    // (COLOR_ATTACHMENT, plus TRANSFER_DST when the surface
+    // allows the final accumulation copy).
+    glass_accum: Int
+    glass_accum_mem: Int
+    glass_accum_view: Int
+    glass_fb_clear: Int
+    glass_fb_load: Int
+    glass_snap: Int
+    glass_snap_mem: Int
+    glass_snap_view: Int
+    glass_desc_set: Int
+    glass_vbuffer: Int
+    glass_vb_mem: Int
+    glass_vb_capacity: Int
+    glass_w: Int
+    glass_h: Int
+    glass_reallocs: Int
+    glass_fallbacks: Int
+    glass_active: Bool
+    glass_broken_w: Int
+    glass_broken_h: Int
+    glass_rp_clear: Int
+    glass_rp_load: Int
+    usage: Int
+    s_barrier: Int
+    s_copy_image: Int
 
 dfn _sc_sym(sc: VkSwapchain, name: Str) -> Int:
     return vk_h_sym(sc.gpu.lib, name)
@@ -116,8 +186,14 @@ dfn _sc_scratch(sc: VkSwapchain, off: Int) -> Ptr:
     [unlock-memory-partial]:
         bits = @pbits(sc.scratch)
     if bits == 0:
-        sc.scratch = vk_h_zero(2048)
+        // Permanent allocation, never the vk_h_zero bump
+        // scratch: present resets the bump, and ensure/upload
+        // allocations then overwrote live present fields in
+        // this scratch (pResults garbage crashed the first
+        // glass present after a resize realloc).
+        sc.scratch = @alloc(2048)
         [unlock-memory-partial]:
+            @memset(sc.scratch, 0, 2048)
             bits = @pbits(sc.scratch)
     var out = _sc_null()
     [unlock-memory-partial]:
@@ -136,13 +212,13 @@ dfn vk_swapchain_empty() -> VkSwapchain:
 
 dfn _sc_empty() -> VkSwapchain:
     var g = vk_empty()
-    return VkSwapchain(g, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, vk_h_zero(2048))
+    return VkSwapchain(g, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, @alloc(2048), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, 0)
 
 // Query caps/formats/modes and (re)create swapchain + views +
 // framebuffers at the clamped extent. Render pass and pipeline are
 // created once by vk_swapchain_open and reused across recreates
 // (the surface format does not change under a live surface).
-dfn _sc_create(sc: VkSwapchain, want_w: Int, want_h: Int) -> Bool:
+dfn _sc_create(sc: VkSwapchain, want_w: Int, want_h: Int, old_swapchain: Int) -> Bool:
     var d = sc.gpu
     var caps = vk_h_zero(64)
     var rc = 0
@@ -280,12 +356,24 @@ dfn _sc_create(sc: VkSwapchain, want_w: Int, want_h: Int) -> Bool:
     vk_h_w32(sci, 44, extent_w)
     vk_h_w32(sci, 48, extent_h)
     vk_h_w32(sci, 52, 1)
-    vk_h_w32(sci, 56, 16)
+    // COLOR_ATTACHMENT, plus TRANSFER_DST when the surface
+    // grants it (phase 33 glass copies the accumulation into
+    // the swapchain image; without it glass falls back).
+    var want_usage = 16
+    if (usage & 2) != 0:
+        want_usage = 18
+    sc.usage = want_usage
+    vk_h_w32(sci, 56, want_usage)
     vk_h_w32(sci, 60, 0)
     vk_h_w32(sci, 80, cur_transform)
     vk_h_w32(sci, 84, alpha)
     vk_h_w32(sci, 88, mode)
     vk_h_w32(sci, 92, 1)
+    // oldSwapchain: retiring through the new swapchain lets the
+    // presentation engine release the old images; destroying the
+    // old swapchain first crashed the next vkQueuePresentKHR on
+    // lavapipe after a window resize.
+    vk_h_w64(sci, 96, old_swapchain)
     var out = vk_h_zero(8)
     [unlock-memory-partial]:
         rc = @call_ptr(@pfrombits(sc.s_create_sc), d.device, sci, 0, out)
@@ -302,6 +390,31 @@ dfn _sc_create(sc: VkSwapchain, want_w: Int, want_h: Int) -> Bool:
     var img_arr = vk_h_zero(8 * nimg)
     [unlock-memory-partial]:
         rc = @call_ptr(@pfrombits(sc.s_sc_images), d.device, sc.swapchain, count_p, img_arr)
+    // One render semaphore per swapchain image: a single
+    // render semaphore reused across presents may still be
+    // held by the presentation engine for a previous image
+    // (validation: swapchain semaphore reuse; on lavapipe the
+    // first present after a resize crashed inside
+    // vkQueuePresentKHR). Old semaphores are retired, not
+    // destroyed here, because a pending present of the old
+    // swapchain may still reference them; close destroys them.
+    var ri = 0
+    while ri < len(sc.render_sems):
+        push(sc.retired_sems, sc.render_sems[ri])
+        ri = ri + 1
+    sc.render_sems = make_array(0, 0)
+    if sc.s_create_sem != 0:
+        var sem_ci = vk_h_zero(24)
+        vk_h_w32(sem_ci, 0, 9)
+        ri = 0
+        while ri < nimg:
+            [unlock-memory-partial]:
+                rc = @call_ptr(@pfrombits(sc.s_create_sem), d.device, sem_ci, 0, out)
+            if rc != 0:
+                d.last_error = ERR_SUBMIT_FAILED
+                return false
+            push(sc.render_sems, vk_h_r64(out, 0))
+            ri = ri + 1
     sc.images = make_array(0, 0)
     sc.views = make_array(0, 0)
     sc.framebuffers = make_array(0, 0)
@@ -332,9 +445,16 @@ dfn _sc_create(sc: VkSwapchain, want_w: Int, want_h: Int) -> Bool:
         vk_h_w32(fbci, 48, extent_w)
         vk_h_w32(fbci, 52, extent_h)
         vk_h_w32(fbci, 56, 1)
-        [unlock-memory-partial]:
-            rc = @call_ptr(@pfrombits(d.s_create_framebuffer), d.device, fbci, 0, out)
-        push(sc.framebuffers, vk_h_r64(out, 0))
+        // First open call runs before the pipeline/render pass
+        // exists (format probe); framebuffers are rebuilt by
+        // the second _sc_create in open. Creating them against
+        // a null render pass is a validation error.
+        if sc.render_pass != 0:
+            [unlock-memory-partial]:
+                rc = @call_ptr(@pfrombits(d.s_create_framebuffer), d.device, fbci, 0, out)
+            push(sc.framebuffers, vk_h_r64(out, 0))
+        else:
+            push(sc.framebuffers, 0)
         ii = ii + 1
     d.last_error = ERR_NONE
     return true
@@ -407,10 +527,11 @@ dfn _sc_glyph_pipeline(sc: VkSwapchain) -> Bool:
     sc.atlas_dsl = vk_h_r64(out, 0)
     var pool_size = vk_h_zero(8)
     vk_h_w32(pool_size, 0, 1)
-    vk_h_w32(pool_size, 4, 2)
+    // atlas + image + glass snapshot descriptor sets
+    vk_h_w32(pool_size, 4, 3)
     var pool_ci = vk_h_zero(40)
     vk_h_w32(pool_ci, 0, 33)
-    vk_h_w32(pool_ci, 20, 2)
+    vk_h_w32(pool_ci, 20, 3)
     vk_h_w32(pool_ci, 24, 1)
     [unlock-memory-partial]:
         vk_h_w64(pool_ci, 32, @pbits(pool_size))
@@ -440,6 +561,12 @@ dfn _sc_glyph_pipeline(sc: VkSwapchain) -> Bool:
         d.last_error = ERR_SUBMIT_FAILED
         return false
     sc.image_desc_set = vk_h_r64(set_arr, 0)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(s_alloc_sets), d.device, set_ai, set_arr)
+    if rc != 0:
+        d.last_error = ERR_SUBMIT_FAILED
+        return false
+    sc.glass_desc_set = vk_h_r64(set_arr, 0)
     var push_range = vk_h_zero(12)
     vk_h_w32(push_range, 0, 1)
     vk_h_w32(push_range, 8, 8)
@@ -481,7 +608,7 @@ dfn _sc_glyph_pipeline(sc: VkSwapchain) -> Bool:
     var binding = vk_h_zero(12)
     vk_h_w32(binding, 4, SC_GLYPH_STRIDE_FLOATS * 4)
     vk_h_w32(binding, 8, 1)
-    var attrs = vk_h_zero(48)
+    var attrs = vk_h_zero(64)
     vk_h_w32(attrs, 8, 109)
     vk_h_w32(attrs, 16, 1)
     vk_h_w32(attrs, 24, 109)
@@ -489,12 +616,15 @@ dfn _sc_glyph_pipeline(sc: VkSwapchain) -> Bool:
     vk_h_w32(attrs, 32, 2)
     vk_h_w32(attrs, 40, 109)
     vk_h_w32(attrs, 44, 32)
+    vk_h_w32(attrs, 48, 3)
+    vk_h_w32(attrs, 56, 109)
+    vk_h_w32(attrs, 60, 48)
     var vinput = vk_h_zero(48)
     vk_h_w32(vinput, 0, 19)
     vk_h_w32(vinput, 20, 1)
     [unlock-memory-partial]:
         vk_h_w64(vinput, 24, @pbits(binding))
-    vk_h_w32(vinput, 32, 3)
+    vk_h_w32(vinput, 32, 4)
     [unlock-memory-partial]:
         vk_h_w64(vinput, 40, @pbits(attrs))
     var iasm = vk_h_zero(32)
@@ -549,13 +679,19 @@ dfn _sc_glyph_pipeline(sc: VkSwapchain) -> Bool:
         d.last_error = ERR_SUBMIT_FAILED
         return false
     sc.glyph_pipeline = vk_h_r64(out, 0)
-    // Image pipeline: same vertex stage, layout and lane shape as
-    // the glyph pipeline; only the fragment stage differs (RGBA
-    // image instead of R8 atlas coverage).
+    // Image pipeline: same layout and lane shape as the glyph
+    // pipeline, but the image vertex stage (it forwards
+    // v_uv_rect at location 3, which the glass branch of
+    // image.frag keys on; the glyph vertex stage does not
+    // write it, so glass panes silently never blurred) and
+    // the image fragment stage (RGBA image / glass composite
+    // instead of R8 atlas coverage).
+    var image_vert_mod = vk_shader_module(d, s_shader, image_vert_spirv())
     var image_frag_mod = vk_shader_module(d, s_shader, image_frag_spirv())
-    if image_frag_mod == 0:
+    if image_vert_mod == 0 or image_frag_mod == 0:
         d.last_error = ERR_SUBMIT_FAILED
         return false
+    vk_h_w64(stages, 24, image_vert_mod)
     vk_h_w64(stages, 72, image_frag_mod)
     [unlock-memory-partial]:
         rc = @call_ptr(@pfrombits(s_pipelines), d.device, 0, 1, gpci, 0, out)
@@ -566,7 +702,126 @@ dfn _sc_glyph_pipeline(sc: VkSwapchain) -> Bool:
     [unlock-memory-partial]:
         @call_ptr(@pfrombits(s_destroy_shader), d.device, vert_mod, 0)
         @call_ptr(@pfrombits(s_destroy_shader), d.device, frag_mod, 0)
+        @call_ptr(@pfrombits(s_destroy_shader), d.device, image_vert_mod, 0)
         @call_ptr(@pfrombits(s_destroy_shader), d.device, image_frag_mod, 0)
+    return true
+
+// Triangle pipeline, created once with the quad pipeline (after
+// it, so the render pass and the push-constant-only sc.layout
+// exist): per-vertex triangle list over the 13-float tri lane,
+// formats/offsets exactly as the offscreen tri pipeline in
+// vulkan_glyph. Dynamic viewport/scissor like the other lanes,
+// so it survives swapchain recreates untouched.
+dfn _sc_tri_pipeline(sc: VkSwapchain) -> Bool:
+    var d = sc.gpu
+    var s_shader = _sc_sym(sc, "vkCreateShaderModule")
+    var s_destroy_shader = _sc_sym(sc, "vkDestroyShaderModule")
+    var s_pipelines = _sc_sym(sc, "vkCreateGraphicsPipelines")
+    if s_shader == 0 or s_pipelines == 0:
+        d.last_error = ERR_NO_DEVICE
+        return false
+    var out = vk_h_zero(8)
+    var rc = 0
+    var vert_mod = vk_shader_module(d, s_shader, tri_vert_spirv())
+    var frag_mod = vk_shader_module(d, s_shader, tri_frag_spirv())
+    if vert_mod == 0 or frag_mod == 0:
+        d.last_error = ERR_SUBMIT_FAILED
+        return false
+    var main_name = vk_h_zero(8)
+    [unlock-memory-partial]:
+        @store_u8(@pfrombits(@pbits(main_name) + 0), 109)
+        @store_u8(@pfrombits(@pbits(main_name) + 1), 97)
+        @store_u8(@pfrombits(@pbits(main_name) + 2), 105)
+        @store_u8(@pfrombits(@pbits(main_name) + 3), 110)
+    var stages = vk_h_zero(96)
+    vk_h_w32(stages, 0, 18)
+    vk_h_w32(stages, 20, 1)
+    vk_h_w64(stages, 24, vert_mod)
+    [unlock-memory-partial]:
+        vk_h_w64(stages, 32, @pbits(main_name))
+    vk_h_w32(stages, 48, 18)
+    vk_h_w32(stages, 68, 16)
+    vk_h_w64(stages, 72, frag_mod)
+    [unlock-memory-partial]:
+        vk_h_w64(stages, 80, @pbits(main_name))
+    var binding = vk_h_zero(12)
+    vk_h_w32(binding, 4, SC_TRI_STRIDE_FLOATS * 4)
+    // input rate 0 (per-vertex) at offset 8, unlike the
+    // instanced quad/glyph/image lanes
+    var attrs = vk_h_zero(64)
+    vk_h_w32(attrs, 8, 103)
+    vk_h_w32(attrs, 16, 1)
+    vk_h_w32(attrs, 24, 109)
+    vk_h_w32(attrs, 28, 8)
+    vk_h_w32(attrs, 32, 2)
+    vk_h_w32(attrs, 40, 109)
+    vk_h_w32(attrs, 44, 24)
+    vk_h_w32(attrs, 48, 3)
+    vk_h_w32(attrs, 56, 106)
+    vk_h_w32(attrs, 60, 40)
+    var vinput = vk_h_zero(48)
+    vk_h_w32(vinput, 0, 19)
+    vk_h_w32(vinput, 20, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(vinput, 24, @pbits(binding))
+    vk_h_w32(vinput, 32, 4)
+    [unlock-memory-partial]:
+        vk_h_w64(vinput, 40, @pbits(attrs))
+    var iasm = vk_h_zero(32)
+    vk_h_w32(iasm, 0, 20)
+    vk_h_w32(iasm, 20, 3)
+    var dyn_states = vk_h_zero(8)
+    vk_h_w32(dyn_states, 4, 1)
+    var dyn = vk_h_zero(32)
+    vk_h_w32(dyn, 0, 27)
+    vk_h_w32(dyn, 20, 2)
+    [unlock-memory-partial]:
+        vk_h_w64(dyn, 24, @pbits(dyn_states))
+    var vpstate = vk_h_zero(48)
+    vk_h_w32(vpstate, 0, 22)
+    vk_h_w32(vpstate, 20, 1)
+    vk_h_w32(vpstate, 32, 1)
+    var rast = vk_h_zero(64)
+    vk_h_w32(rast, 0, 23)
+    vk_h_wf32(rast, 56, 1.0)
+    var msaa = vk_h_zero(48)
+    vk_h_w32(msaa, 0, 24)
+    vk_h_w32(msaa, 20, 1)
+    var blend_att = vk_h_zero(32)
+    vk_h_w32(blend_att, 0, 1)
+    vk_h_w32(blend_att, 4, 1)
+    vk_h_w32(blend_att, 8, 7)
+    vk_h_w32(blend_att, 16, 1)
+    vk_h_w32(blend_att, 20, 7)
+    vk_h_w32(blend_att, 28, 15)
+    var blend = vk_h_zero(56)
+    vk_h_w32(blend, 0, 26)
+    vk_h_w32(blend, 28, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(blend, 32, @pbits(blend_att))
+    var gpci = vk_h_zero(144)
+    vk_h_w32(gpci, 0, 28)
+    vk_h_w32(gpci, 20, 2)
+    [unlock-memory-partial]:
+        vk_h_w64(gpci, 24, @pbits(stages))
+        vk_h_w64(gpci, 32, @pbits(vinput))
+        vk_h_w64(gpci, 40, @pbits(iasm))
+        vk_h_w64(gpci, 56, @pbits(vpstate))
+        vk_h_w64(gpci, 64, @pbits(rast))
+        vk_h_w64(gpci, 72, @pbits(msaa))
+        vk_h_w64(gpci, 88, @pbits(blend))
+        vk_h_w64(gpci, 96, @pbits(dyn))
+    vk_h_w64(gpci, 104, sc.layout)
+    vk_h_w64(gpci, 112, sc.render_pass)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(s_pipelines), d.device, 0, 1, gpci, 0, out)
+    if rc != 0:
+        d.last_error = ERR_SUBMIT_FAILED
+        return false
+    sc.tri_pipeline = vk_h_r64(out, 0)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(s_destroy_shader), d.device, vert_mod, 0)
+        @call_ptr(@pfrombits(s_destroy_shader), d.device, frag_mod, 0)
     return true
 
 // Render pass (final layout PRESENT_SRC) + quad pipeline, created
@@ -645,7 +900,7 @@ dfn _sc_pipeline(sc: VkSwapchain) -> Bool:
     var binding = vk_h_zero(12)
     vk_h_w32(binding, 4, QUAD_STRIDE_FLOATS * 4)
     vk_h_w32(binding, 8, 1)
-    var attrs = vk_h_zero(48)
+    var attrs = vk_h_zero(96)
     vk_h_w32(attrs, 8, 109)
     vk_h_w32(attrs, 16, 1)
     vk_h_w32(attrs, 24, 109)
@@ -653,12 +908,21 @@ dfn _sc_pipeline(sc: VkSwapchain) -> Bool:
     vk_h_w32(attrs, 32, 2)
     vk_h_w32(attrs, 40, 103)
     vk_h_w32(attrs, 44, 32)
+    vk_h_w32(attrs, 48, 3)
+    vk_h_w32(attrs, 56, 109)
+    vk_h_w32(attrs, 60, 40)
+    vk_h_w32(attrs, 64, 4)
+    vk_h_w32(attrs, 72, 109)
+    vk_h_w32(attrs, 76, 56)
+    vk_h_w32(attrs, 80, 5)
+    vk_h_w32(attrs, 88, 109)
+    vk_h_w32(attrs, 92, 72)
     var vinput = vk_h_zero(48)
     vk_h_w32(vinput, 0, 19)
     vk_h_w32(vinput, 20, 1)
     [unlock-memory-partial]:
         vk_h_w64(vinput, 24, @pbits(binding))
-    vk_h_w32(vinput, 32, 3)
+    vk_h_w32(vinput, 32, 6)
     [unlock-memory-partial]:
         vk_h_w64(vinput, 40, @pbits(attrs))
     var iasm = vk_h_zero(32)
@@ -729,6 +993,8 @@ dfn _sc_pipeline(sc: VkSwapchain) -> Bool:
     [unlock-memory-partial]:
         @call_ptr(@pfrombits(s_destroy_shader), d.device, vert_mod, 0)
         @call_ptr(@pfrombits(s_destroy_shader), d.device, frag_mod, 0)
+    if not _sc_tri_pipeline(sc):
+        return false
     return _sc_glyph_pipeline(sc)
 
 // Open device + surface + swapchain for an X11 (display, window).
@@ -781,7 +1047,7 @@ dfn _sc_open_impl(display: Int, window: Int, width: Int, height: Int, surface_ki
     // against nothing, so probe the format through caps path first
     // by creating the swapchain, then pipeline, then framebuffers
     // are rebuilt in _sc_create on the second call.
-    if not _sc_create(sc, width, height):
+    if not _sc_create(sc, width, height, 0):
         return sc
     if not _sc_pipeline(sc):
         return sc
@@ -789,7 +1055,7 @@ dfn _sc_open_impl(display: Int, window: Int, width: Int, height: Int, surface_ki
     [unlock-memory-partial]:
         @call_ptr(@pfrombits(d.s_device_wait_idle), d.device)
     _sc_destroy_images(sc)
-    if not _sc_create(sc, width, height):
+    if not _sc_create(sc, width, height, 0):
         return sc
     // command pool + one resettable command buffer
     var out = vk_h_zero(8)
@@ -832,9 +1098,41 @@ dfn _sc_recreate(sc: VkSwapchain, width: Int, height: Int) -> Bool:
     var d = sc.gpu
     [unlock-memory-partial]:
         @call_ptr(@pfrombits(d.s_device_wait_idle), d.device)
+    var old_swapchain = sc.swapchain
+    sc.swapchain = 0
     _sc_destroy_images(sc)
+    // Fresh acquire semaphore, old one retired (not destroyed:
+    // a pending operation may still reference it). Whether an
+    // OUT_OF_DATE acquire signals the semaphore is driver
+    // territory; reusing it for the retry acquire risks a
+    // double signal. Render semaphores are per-image (see
+    // _sc_create) and retired there.
+    if sc.acquire_sem != 0 and sc.s_create_sem != 0:
+        push(sc.retired_sems, sc.acquire_sem)
+        var sem_ci = vk_h_zero(24)
+        vk_h_w32(sem_ci, 0, 9)
+        var out = vk_h_zero(8)
+        var rc = 0
+        [unlock-memory-partial]:
+            rc = @call_ptr(@pfrombits(sc.s_create_sem), d.device, sem_ci, 0, out)
+        if rc != 0:
+            d.last_error = ERR_SUBMIT_FAILED
+            return false
+        sc.acquire_sem = vk_h_r64(out, 0)
+    if sc.fence != 0 and sc.s_reset_fences != 0:
+        var fence_arr = vk_h_zero(8)
+        vk_h_w64(fence_arr, 0, sc.fence)
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(sc.s_reset_fences), d.device, 1, fence_arr)
     sc.recreates = sc.recreates + 1
-    return _sc_create(sc, width, height)
+    var ok = _sc_create(sc, width, height, old_swapchain)
+    if old_swapchain != 0:
+        // Retire, do not destroy yet: the presentation engine
+        // may still hold old images (device idle does not wait
+        // presentation); destroying here crashed the next
+        // vkQueuePresentKHR on lavapipe. Close destroys them.
+        push(sc.retired_swapchains, old_swapchain)
+    return ok
 
 dfn vk_swapchain_resize(sc: VkSwapchain, width: Int, height: Int) -> Bool:
     if sc.gpu.device == 0 or width <= 0 or height <= 0:
@@ -842,9 +1140,10 @@ dfn vk_swapchain_resize(sc: VkSwapchain, width: Int, height: Int) -> Bool:
         return false
     return _sc_recreate(sc, width, height)
 
-// Grow/write one host-visible instance lane buffer for this frame.
-// lane selects the buffer: 0 quad (10-float stride), 1 glyph and
-// 2 image (both 12-float stride).
+// Grow/write one host-visible lane buffer for this frame.
+// lane selects the buffer: 0 quad (22-float stride), 1 glyph,
+// 2 image and 4 glass panes (all 16-float stride), 3 triangle
+// vertices (13-float stride, count is a vertex count).
 dfn _sc_write_instances(sc: VkSwapchain, instances: [Float], count: Int, stride_floats: Int, lane: Int) -> Bool:
     var d = sc.gpu
     var capacity = sc.vb_capacity
@@ -852,6 +1151,10 @@ dfn _sc_write_instances(sc: VkSwapchain, instances: [Float], count: Int, stride_
         capacity = sc.glyph_vb_capacity
     if lane == 2:
         capacity = sc.image_vb_capacity
+    if lane == 3:
+        capacity = sc.tri_vb_capacity
+    if lane == 4:
+        capacity = sc.glass_vb_capacity
     if count > capacity:
         [unlock-memory-partial]:
             @call_ptr(@pfrombits(d.s_device_wait_idle), d.device)
@@ -873,6 +1176,18 @@ dfn _sc_write_instances(sc: VkSwapchain, instances: [Float], count: Int, stride_
                 @call_ptr(@pfrombits(d.s_free_mem), d.device, sc.image_vb_mem, 0)
             sc.image_vbuffer = 0
             sc.image_vb_mem = 0
+        if lane == 4 and sc.glass_vbuffer != 0:
+            [unlock-memory-partial]:
+                @call_ptr(@pfrombits(d.s_destroy_buffer), d.device, sc.glass_vbuffer, 0)
+                @call_ptr(@pfrombits(d.s_free_mem), d.device, sc.glass_vb_mem, 0)
+            sc.glass_vbuffer = 0
+            sc.glass_vb_mem = 0
+        if lane == 3 and sc.tri_vbuffer != 0:
+            [unlock-memory-partial]:
+                @call_ptr(@pfrombits(d.s_destroy_buffer), d.device, sc.tri_vbuffer, 0)
+                @call_ptr(@pfrombits(d.s_free_mem), d.device, sc.tri_vb_mem, 0)
+            sc.tri_vbuffer = 0
+            sc.tri_vb_mem = 0
         var cap = count
         if cap < 256:
             cap = 256
@@ -909,6 +1224,14 @@ dfn _sc_write_instances(sc: VkSwapchain, instances: [Float], count: Int, stride_
             sc.image_vbuffer = buffer
             sc.image_vb_mem = mem
             sc.image_vb_capacity = cap
+        if lane == 3:
+            sc.tri_vbuffer = buffer
+            sc.tri_vb_mem = mem
+            sc.tri_vb_capacity = cap
+        if lane == 4:
+            sc.glass_vbuffer = buffer
+            sc.glass_vb_mem = mem
+            sc.glass_vb_capacity = cap
         if lane == 0:
             sc.vbuffer = buffer
             sc.vb_mem = mem
@@ -920,6 +1243,10 @@ dfn _sc_write_instances(sc: VkSwapchain, instances: [Float], count: Int, stride_
         mem2 = sc.glyph_vb_mem
     if lane == 2:
         mem2 = sc.image_vb_mem
+    if lane == 3:
+        mem2 = sc.tri_vb_mem
+    if lane == 4:
+        mem2 = sc.glass_vb_mem
     var mapped = _sc_scratch(sc, 512)
     var rc2 = 0
     [unlock-memory-partial]:
@@ -1314,10 +1641,379 @@ dfn _sc_upload_image(sc: VkSwapchain, image_pixels: [Int], image_w: Int, image_h
     d.last_error = ERR_NONE
     return true
 
+// ---- true backdrop-blur glass on the live swapchain (phase 33) ----
+//
+// Mirror of the D3D12 glass present: when a frame carries
+// glass panes, it renders into a pooled accumulation image
+// (swapchain format, so lane pipelines and blending match) in
+// segment order, except each pane replaces its mode-7 fallback
+// quad: glyphs/tris declared before the pane flush first, the
+// pane region expanded by the blur radius copies to a pooled
+// snapshot image, and the pane draws through the image
+// pipeline glass branch sampling the snapshot (sRGB view, so
+// the 5x5 Gaussian taps blur in linear space). Later panes
+// snapshot the accumulation including earlier glass, so nested
+// panes frost what is actually behind them. The frame ends
+// copying the accumulation into the acquired swapchain image
+// (needs TRANSFER_DST usage, requested at create when the
+// surface grants it). No panes: the original direct swapchain
+// render pass, unchanged. Resource failure at a size falls
+// back to the mode-7 quads for that size only, counted in
+// glass_fallbacks; a resize retries. Both images reallocate
+// only on size change (glass_reallocs counts allocations).
+
+// Accumulation render pass: same attachment format/samples as
+// the swapchain pass (pipelines stay compatible), final layout
+// COLOR_ATTACHMENT_OPTIMAL so the snapshot copy and the next
+// load pass can follow. load_op/initial differ clear vs load.
+dfn _sc_glass_render_pass(sc: VkSwapchain, load_op: Int, initial_layout: Int) -> Int:
+    var d = sc.gpu
+    var att = vk_h_zero(36)
+    vk_h_w32(att, 4, sc.format)
+    vk_h_w32(att, 8, 1)
+    vk_h_w32(att, 12, load_op)
+    vk_h_w32(att, 16, 0)
+    vk_h_w32(att, 20, 2)
+    vk_h_w32(att, 24, 1)
+    vk_h_w32(att, 28, initial_layout)
+    vk_h_w32(att, 32, 2)
+    var ref = vk_h_zero(8)
+    vk_h_w32(ref, 4, 2)
+    var sub = vk_h_zero(72)
+    vk_h_w32(sub, 24, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(sub, 32, @pbits(ref))
+    var dep = vk_h_zero(28)
+    vk_h_w32(dep, 4, 0 - 1)
+    vk_h_w32(dep, 8, 1024)
+    vk_h_w32(dep, 12, 1024)
+    vk_h_w32(dep, 16, 0)
+    vk_h_w32(dep, 20, 256)
+    var rpci = vk_h_zero(64)
+    vk_h_w32(rpci, 0, 38)
+    vk_h_w32(rpci, 20, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(rpci, 24, @pbits(att))
+    vk_h_w32(rpci, 32, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(rpci, 40, @pbits(sub))
+    vk_h_w32(rpci, 48, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(rpci, 56, @pbits(dep))
+    var out = vk_h_zero(8)
+    var rc = 0
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_render_pass), d.device, rpci, 0, out)
+    if rc != 0:
+        return 0
+    return vk_h_r64(out, 0)
+
+// Create one pooled glass image + view at the swapchain size.
+// kind 0 = accumulation (COLOR_ATTACHMENT | TRANSFER_SRC),
+// kind 1 = snapshot (SAMPLED | TRANSFER_DST). Stores into the
+// matching fields; false on any failure (fields left zero).
+dfn _sc_glass_image(sc: VkSwapchain, kind: Int) -> Bool:
+    var d = sc.gpu
+    var usage = 17
+    if kind == 1:
+        usage = 6
+    var out = vk_h_zero(8)
+    var rc = 0
+    var ici = vk_h_zero(88)
+    vk_h_w32(ici, 0, 14)
+    vk_h_w32(ici, 20, 1)
+    vk_h_w32(ici, 24, sc.format)
+    vk_h_w32(ici, 28, sc.width)
+    vk_h_w32(ici, 32, sc.height)
+    vk_h_w32(ici, 36, 1)
+    vk_h_w32(ici, 40, 1)
+    vk_h_w32(ici, 44, 1)
+    vk_h_w32(ici, 48, 1)
+    vk_h_w32(ici, 56, usage)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_image), d.device, ici, 0, out)
+    if rc != 0:
+        return false
+    var image = vk_h_r64(out, 0)
+    var req = vk_h_zero(24)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_image_mem_req), d.device, image, req)
+    var mem_type = vk_h_mem_type(d, vk_h_r32(req, 16), 1)
+    if mem_type < 0:
+        mem_type = vk_h_mem_type(d, vk_h_r32(req, 16), 0)
+    var mem = vk_h_alloc(d, vk_h_r64(req, 0), mem_type)
+    if mem == 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(d.s_destroy_image), d.device, image, 0)
+        return false
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_bind_image_mem), d.device, image, mem, 0)
+    var ivci = vk_h_zero(80)
+    vk_h_w32(ivci, 0, 15)
+    vk_h_w64(ivci, 24, image)
+    vk_h_w32(ivci, 32, 1)
+    vk_h_w32(ivci, 36, sc.format)
+    vk_h_w32(ivci, 56, 1)
+    vk_h_w32(ivci, 64, 1)
+    vk_h_w32(ivci, 72, 1)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_image_view), d.device, ivci, 0, out)
+    if rc != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(d.s_destroy_image), d.device, image, 0)
+            @call_ptr(@pfrombits(d.s_free_mem), d.device, mem, 0)
+        return false
+    var view = vk_h_r64(out, 0)
+    if kind == 0:
+        sc.glass_accum = image
+        sc.glass_accum_mem = mem
+        sc.glass_accum_view = view
+    else:
+        sc.glass_snap = image
+        sc.glass_snap_mem = mem
+        sc.glass_snap_view = view
+    return true
+
+dfn _sc_glass_destroy_targets(sc: VkSwapchain) -> Unit:
+    var d = sc.gpu
+    if sc.glass_fb_clear != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(d.s_destroy_framebuffer), d.device, sc.glass_fb_clear, 0)
+        sc.glass_fb_clear = 0
+    if sc.glass_fb_load != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(d.s_destroy_framebuffer), d.device, sc.glass_fb_load, 0)
+        sc.glass_fb_load = 0
+    if sc.glass_accum_view != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(d.s_destroy_image_view), d.device, sc.glass_accum_view, 0)
+        sc.glass_accum_view = 0
+    if sc.glass_accum != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(d.s_destroy_image), d.device, sc.glass_accum, 0)
+            @call_ptr(@pfrombits(d.s_free_mem), d.device, sc.glass_accum_mem, 0)
+        sc.glass_accum = 0
+        sc.glass_accum_mem = 0
+    if sc.glass_snap_view != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(d.s_destroy_image_view), d.device, sc.glass_snap_view, 0)
+        sc.glass_snap_view = 0
+    if sc.glass_snap != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(d.s_destroy_image), d.device, sc.glass_snap, 0)
+            @call_ptr(@pfrombits(d.s_free_mem), d.device, sc.glass_snap_mem, 0)
+        sc.glass_snap = 0
+        sc.glass_snap_mem = 0
+    sc.glass_w = 0
+    sc.glass_h = 0
+
+// Ensure the pooled accumulation + snapshot match the current
+// swapchain size. Called after acquire, before recording, so
+// destroying the old pair after device idle is safe and the
+// descriptor update lands before any draw. False = fall back
+// to mode-7 quads at this size.
+dfn _sc_glass_ensure(sc: VkSwapchain) -> Bool:
+    var d = sc.gpu
+    if sc.glass_accum != 0 and sc.glass_snap != 0 and sc.glass_w == sc.width and sc.glass_h == sc.height:
+        return true
+    if sc.glass_broken_w == sc.width and sc.glass_broken_h == sc.height and sc.width > 0:
+        return false
+    if sc.width <= 0 or sc.height <= 0 or (sc.usage & 2) == 0 or sc.glass_desc_set == 0 or sc.atlas_sampler == 0:
+        sc.glass_broken_w = sc.width
+        sc.glass_broken_h = sc.height
+        return false
+    if sc.s_barrier == 0:
+        sc.s_barrier = _sc_sym(sc, "vkCmdPipelineBarrier")
+    if sc.s_copy_image == 0:
+        sc.s_copy_image = _sc_sym(sc, "vkCmdCopyImage")
+    var s_update_sets = _sc_sym(sc, "vkUpdateDescriptorSets")
+    if sc.s_barrier == 0 or sc.s_copy_image == 0 or s_update_sets == 0:
+        sc.glass_broken_w = sc.width
+        sc.glass_broken_h = sc.height
+        return false
+    // No device wait idle here: the present fence wait
+    // serializes frames, and idling between acquire and
+    // submit (or right before acquire after a recreate)
+    // crashed the next present on lavapipe.
+    // Retire the old pair instead of destroying it here: the
+    // glass descriptor set still references the old snapshot
+    // view until the update below, and destroying the pair at
+    // realloc crashed the next vkQueuePresentKHR on lavapipe
+    // (zero validation errors). Close destroys retired pairs.
+    if sc.glass_fb_clear != 0:
+        push(sc.retired_glass_fbs, sc.glass_fb_clear)
+        sc.glass_fb_clear = 0
+    if sc.glass_fb_load != 0:
+        push(sc.retired_glass_fbs, sc.glass_fb_load)
+        sc.glass_fb_load = 0
+    if sc.glass_accum_view != 0:
+        push(sc.retired_glass_views, sc.glass_accum_view)
+        sc.glass_accum_view = 0
+    if sc.glass_accum != 0:
+        push(sc.retired_glass_images, sc.glass_accum)
+        push(sc.retired_glass_mems, sc.glass_accum_mem)
+        sc.glass_accum = 0
+        sc.glass_accum_mem = 0
+    if sc.glass_snap_view != 0:
+        push(sc.retired_glass_views, sc.glass_snap_view)
+        sc.glass_snap_view = 0
+    if sc.glass_snap != 0:
+        push(sc.retired_glass_images, sc.glass_snap)
+        push(sc.retired_glass_mems, sc.glass_snap_mem)
+        sc.glass_snap = 0
+        sc.glass_snap_mem = 0
+    sc.glass_w = 0
+    sc.glass_h = 0
+    if sc.glass_rp_clear == 0:
+        sc.glass_rp_clear = _sc_glass_render_pass(sc, 1, 0)
+    if sc.glass_rp_load == 0:
+        sc.glass_rp_load = _sc_glass_render_pass(sc, 0, 2)
+    var ok = sc.glass_rp_clear != 0 and sc.glass_rp_load != 0
+    if ok and not _sc_glass_image(sc, 0):
+        ok = false
+    if ok and not _sc_glass_image(sc, 1):
+        ok = false
+    if ok:
+        var att_arr = vk_h_zero(8)
+        vk_h_w64(att_arr, 0, sc.glass_accum_view)
+        var fbci = vk_h_zero(64)
+        vk_h_w32(fbci, 0, 37)
+        vk_h_w32(fbci, 32, 1)
+        [unlock-memory-partial]:
+            vk_h_w64(fbci, 40, @pbits(att_arr))
+        vk_h_w32(fbci, 48, sc.width)
+        vk_h_w32(fbci, 52, sc.height)
+        vk_h_w32(fbci, 56, 1)
+        var out = vk_h_zero(8)
+        var rc = 0
+        vk_h_w64(fbci, 24, sc.glass_rp_clear)
+        [unlock-memory-partial]:
+            rc = @call_ptr(@pfrombits(d.s_create_framebuffer), d.device, fbci, 0, out)
+        if rc == 0:
+            sc.glass_fb_clear = vk_h_r64(out, 0)
+            vk_h_w64(fbci, 24, sc.glass_rp_load)
+            [unlock-memory-partial]:
+                rc = @call_ptr(@pfrombits(d.s_create_framebuffer), d.device, fbci, 0, out)
+        if rc == 0:
+            sc.glass_fb_load = vk_h_r64(out, 0)
+        else:
+            ok = false
+    if not ok:
+        _sc_glass_destroy_targets(sc)
+        sc.glass_broken_w = sc.width
+        sc.glass_broken_h = sc.height
+        d.last_error = ERR_OUT_OF_MEMORY
+        return false
+    var image_info = vk_h_zero(24)
+    vk_h_w64(image_info, 0, sc.atlas_sampler)
+    vk_h_w64(image_info, 8, sc.glass_snap_view)
+    vk_h_w32(image_info, 16, 5)
+    var write_set = vk_h_zero(64)
+    vk_h_w32(write_set, 0, 35)
+    vk_h_w64(write_set, 16, sc.glass_desc_set)
+    vk_h_w32(write_set, 32, 1)
+    vk_h_w32(write_set, 36, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(write_set, 40, @pbits(image_info))
+        @call_ptr(@pfrombits(s_update_sets), d.device, 1, write_set, 0, 0)
+    sc.glass_w = sc.width
+    sc.glass_h = sc.height
+    sc.glass_broken_w = 0
+    sc.glass_broken_h = 0
+    sc.glass_reallocs = sc.glass_reallocs + 1
+    d.last_error = ERR_NONE
+    return true
+
+// One image layout transition on the present command buffer,
+// in carved scratch (no per-frame allocation). Layouts:
+// UNDEFINED 0, COLOR_ATTACHMENT_OPTIMAL 2,
+// SHADER_READ_ONLY_OPTIMAL 5, TRANSFER_SRC_OPTIMAL 6,
+// TRANSFER_DST_OPTIMAL 7, PRESENT_SRC 1000001002.
+dfn _sc_barrier(sc: VkSwapchain, image: Int, old_layout: Int, new_layout: Int, src_stage: Int, dst_stage: Int, src_access: Int, dst_access: Int) -> Unit:
+    var barrier = _sc_scratch(sc, 600)
+    var i = 0
+    while i < 72:
+        vk_h_w32(barrier, i, 0)
+        i = i + 4
+    vk_h_w32(barrier, 0, 45)
+    vk_h_w32(barrier, 16, src_access)
+    vk_h_w32(barrier, 20, dst_access)
+    vk_h_w32(barrier, 24, old_layout)
+    vk_h_w32(barrier, 28, new_layout)
+    vk_h_w32(barrier, 32, 0 - 1)
+    vk_h_w32(barrier, 36, 0 - 1)
+    vk_h_w64(barrier, 40, image)
+    vk_h_w32(barrier, 48, 1)
+    vk_h_w32(barrier, 56, 1)
+    vk_h_w32(barrier, 64, 1)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(sc.s_barrier), sc.cmd, src_stage, dst_stage, 0, 0, 0, 0, 0, 1, barrier)
+
+// Copy one rectangle between images on the present command
+// buffer (VkImageCopy in carved scratch).
+dfn _sc_copy_rect(sc: VkSwapchain, src_image: Int, src_layout: Int, dst_image: Int, dst_layout: Int, x0: Int, y0: Int, x1: Int, y1: Int) -> Unit:
+    var copy_region = _sc_scratch(sc, 688)
+    var i = 0
+    while i < 68:
+        vk_h_w32(copy_region, i, 0)
+        i = i + 4
+    vk_h_w32(copy_region, 0, 1)
+    vk_h_w32(copy_region, 12, 1)
+    vk_h_w32(copy_region, 16, x0)
+    vk_h_w32(copy_region, 20, y0)
+    vk_h_w32(copy_region, 28, 1)
+    vk_h_w32(copy_region, 40, 1)
+    vk_h_w32(copy_region, 44, x0)
+    vk_h_w32(copy_region, 48, y0)
+    vk_h_w32(copy_region, 56, x1 - x0)
+    vk_h_w32(copy_region, 60, y1 - y0)
+    vk_h_w32(copy_region, 64, 1)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(sc.s_copy_image), sc.cmd, src_image, src_layout, dst_image, dst_layout, 1, copy_region)
+
+// Lane range draws shared by the plain and glass presents
+// (vkCmdDraw firstInstance for instanced lanes, firstVertex
+// for tris). Empty ranges draw nothing. vb_arr/vb_off/push_data
+// are the present's carved scratch.
+dfn _sc_draw_quad_range(sc: VkSwapchain, from: Int, to: Int, vb_arr: Ptr, vb_off: Ptr, push_data: Ptr) -> Unit:
+    if to <= from:
+        return
+    vk_h_w64(vb_arr, 0, sc.vbuffer)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(sc.s_bind_pipeline), sc.cmd, 0, sc.pipeline)
+        @call_ptr(@pfrombits(sc.s_bind_vb), sc.cmd, 0, 1, vb_arr, vb_off)
+        @call_ptr(@pfrombits(sc.s_push), sc.cmd, sc.layout, 1, 0, 8, push_data)
+        @call_ptr(@pfrombits(sc.s_draw), sc.cmd, 6, to - from, 0, from)
+
+dfn _sc_draw_sampled_range(sc: VkSwapchain, pipeline: Int, desc_set: Int, vbuffer: Int, from: Int, to: Int, vb_arr: Ptr, vb_off: Ptr, push_data: Ptr) -> Unit:
+    if to <= from:
+        return
+    vk_h_w64(vb_arr, 0, vbuffer)
+    var set_arr = _sc_scratch(sc, 216)
+    vk_h_w64(set_arr, 0, desc_set)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(sc.s_bind_pipeline), sc.cmd, 0, pipeline)
+        @call_ptr(@pfrombits(sc.s_bind_sets), sc.cmd, 0, sc.glyph_layout, 0, 1, set_arr, 0, 0)
+        @call_ptr(@pfrombits(sc.s_bind_vb), sc.cmd, 0, 1, vb_arr, vb_off)
+        @call_ptr(@pfrombits(sc.s_push), sc.cmd, sc.glyph_layout, 1, 0, 8, push_data)
+        @call_ptr(@pfrombits(sc.s_draw), sc.cmd, 6, to - from, 0, from)
+
+dfn _sc_draw_tri_range(sc: VkSwapchain, from: Int, to: Int, vb_arr: Ptr, vb_off: Ptr, push_data: Ptr) -> Unit:
+    if to <= from:
+        return
+    vk_h_w64(vb_arr, 0, sc.tri_vbuffer)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(sc.s_bind_pipeline), sc.cmd, 0, sc.tri_pipeline)
+        @call_ptr(@pfrombits(sc.s_bind_vb), sc.cmd, 0, 1, vb_arr, vb_off)
+        @call_ptr(@pfrombits(sc.s_push), sc.cmd, sc.layout, 1, 0, 8, push_data)
+        @call_ptr(@pfrombits(sc.s_draw), sc.cmd, to - from, 1, from, 0)
+
 // Present one quad-only frame. See vk_swapchain_present_glyphs for
 // the same present with a glyph lane sampling an R8 atlas.
 dfn vk_swapchain_present(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, instances: [Float], count: Int) -> Bool:
-    return _sc_present_impl(sc, bg_r, bg_g, bg_b, instances, count, make_array(0, 0.0), 0, make_array(0, 0), 0, 0, 0, make_array(0, 0.0), 0, make_array(0, 0), 0, 0, 0)
+    var no_segs = make_array(0, 0)
+    var no_tris = make_array(0, 0.0)
+    return _sc_present_impl(sc, bg_r, bg_g, bg_b, instances, count, make_array(0, 0.0), 0, make_array(0, 0), 0, 0, 0, make_array(0, 0.0), 0, make_array(0, 0), 0, 0, 0, no_segs, no_segs, no_segs, 0, no_tris, 0, no_tris, 0, no_segs, no_segs, no_segs)
 
 // Present one frame with text: acquire, one instanced quad draw
 // then one instanced glyph draw sampling the atlas (uploaded only
@@ -1325,16 +2021,46 @@ dfn vk_swapchain_present(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float,
 // Recreates once on out-of-date. Either lane may be empty; a glyph
 // lane without a valid atlas fails closed.
 dfn vk_swapchain_present_glyphs(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, instances: [Float], count: Int, glyph_instances: [Float], glyph_count: Int, atlas_alpha: [Int], atlas_w: Int, atlas_h: Int, atlas_version: Int) -> Bool:
-    return _sc_present_impl(sc, bg_r, bg_g, bg_b, instances, count, glyph_instances, glyph_count, atlas_alpha, atlas_w, atlas_h, atlas_version, make_array(0, 0.0), 0, make_array(0, 0), 0, 0, 0)
+    var no_segs = make_array(0, 0)
+    var no_tris = make_array(0, 0.0)
+    return _sc_present_impl(sc, bg_r, bg_g, bg_b, instances, count, glyph_instances, glyph_count, atlas_alpha, atlas_w, atlas_h, atlas_version, make_array(0, 0.0), 0, make_array(0, 0), 0, 0, 0, no_segs, no_segs, no_segs, 0, no_tris, 0, no_tris, 0, no_segs, no_segs, no_segs)
 
-// Same present plus an RGBA image lane (12-float instances like
+// Same present plus an RGBA image lane (16-float instances like
 // the glyph lane, drawn last, sampling one RGBA8 sRGB texture
 // uploaded only when image_version or the size changes). This is
 // the Vulkan counterpart of d3d12_present_quads_glyphs_image.
 dfn vk_swapchain_present_glyphs_image(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, instances: [Float], count: Int, glyph_instances: [Float], glyph_count: Int, atlas_alpha: [Int], atlas_w: Int, atlas_h: Int, atlas_version: Int, image_instances: [Float], image_count: Int, image_pixels: [Int], image_w: Int, image_h: Int, image_version: Int) -> Bool:
-    return _sc_present_impl(sc, bg_r, bg_g, bg_b, instances, count, glyph_instances, glyph_count, atlas_alpha, atlas_w, atlas_h, atlas_version, image_instances, image_count, image_pixels, image_w, image_h, image_version)
+    var no_segs = make_array(0, 0)
+    var no_tris = make_array(0, 0.0)
+    return _sc_present_impl(sc, bg_r, bg_g, bg_b, instances, count, glyph_instances, glyph_count, atlas_alpha, atlas_w, atlas_h, atlas_version, image_instances, image_count, image_pixels, image_w, image_h, image_version, no_segs, no_segs, no_segs, 0, no_tris, 0, no_tris, 0, no_segs, no_segs, no_segs)
 
-dfn _sc_present_impl(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, instances: [Float], count: Int, glyph_instances: [Float], glyph_count: Int, atlas_alpha: [Int], atlas_w: Int, atlas_h: Int, atlas_version: Int, image_instances: [Float], image_count: Int, image_pixels: [Int], image_w: Int, image_h: Int, image_version: Int) -> Bool:
+// Same present with ordered segment boundaries (see
+// gpu_segments_tri_valid in gpu.velo): quads/glyphs/tris
+// interleave per segment so a later quad covers earlier
+// glyphs and icons; the image lane still draws last.
+// tri_count is a vertex count (multiple of 3, 13 floats per
+// vertex). seg_count 0 is the unsegmented order (quads, then
+// glyphs, then tris, then the image lane). Signature mirrors
+// d3d12_present_quads_glyphs_image_segmented.
+dfn vk_swapchain_present_glyphs_image_segmented(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, instances: [Float], count: Int, glyph_instances: [Float], glyph_count: Int, atlas_alpha: [Int], atlas_w: Int, atlas_h: Int, atlas_version: Int, image_instances: [Float], image_count: Int, image_pixels: [Int], image_w: Int, image_h: Int, image_version: Int, seg_quad_ends: [Int], seg_glyph_ends: [Int], seg_tri_ends: [Int], seg_count: Int, tris: [Float], tri_count: Int) -> Bool:
+    var no_glass = make_array(0, 0.0)
+    var no_idx = make_array(0, 0)
+    return _sc_present_impl(sc, bg_r, bg_g, bg_b, instances, count, glyph_instances, glyph_count, atlas_alpha, atlas_w, atlas_h, atlas_version, image_instances, image_count, image_pixels, image_w, image_h, image_version, seg_quad_ends, seg_glyph_ends, seg_tri_ends, seg_count, tris, tri_count, no_glass, 0, no_idx, no_idx, no_idx)
+
+// Same segmented present with true backdrop-blur glass panes
+// (phase 33, mirror of
+// d3d12_present_quads_glyphs_image_segmented_glass):
+// glass_instances are 16-float panes and
+// glass_quad/glass_glyph/glass_tri their declaration-order
+// split points (gpu_glass_valid in gpu.velo). Each pane draws
+// blurred in place of its mode-7 fallback quad, which is
+// skipped, so no double tint. Resource failure falls back to
+// the fallback quads, counted in sc.glass_fallbacks with
+// sc.glass_active false.
+dfn vk_swapchain_present_glyphs_image_segmented_glass(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, instances: [Float], count: Int, glyph_instances: [Float], glyph_count: Int, atlas_alpha: [Int], atlas_w: Int, atlas_h: Int, atlas_version: Int, image_instances: [Float], image_count: Int, image_pixels: [Int], image_w: Int, image_h: Int, image_version: Int, seg_quad_ends: [Int], seg_glyph_ends: [Int], seg_tri_ends: [Int], seg_count: Int, tris: [Float], tri_count: Int, glass_instances: [Float], glass_count: Int, glass_quad: [Int], glass_glyph: [Int], glass_tri: [Int]) -> Bool:
+    return _sc_present_impl(sc, bg_r, bg_g, bg_b, instances, count, glyph_instances, glyph_count, atlas_alpha, atlas_w, atlas_h, atlas_version, image_instances, image_count, image_pixels, image_w, image_h, image_version, seg_quad_ends, seg_glyph_ends, seg_tri_ends, seg_count, tris, tri_count, glass_instances, glass_count, glass_quad, glass_glyph, glass_tri)
+
+dfn _sc_present_impl(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, instances: [Float], count: Int, glyph_instances: [Float], glyph_count: Int, atlas_alpha: [Int], atlas_w: Int, atlas_h: Int, atlas_version: Int, image_instances: [Float], image_count: Int, image_pixels: [Int], image_w: Int, image_h: Int, image_version: Int, seg_quad_ends: [Int], seg_glyph_ends: [Int], seg_tri_ends: [Int], seg_count: Int, tris: [Float], tri_count: Int, glass_instances: [Float], glass_count: Int, glass_quad: [Int], glass_glyph: [Int], glass_tri: [Int]) -> Bool:
     vk_h_scratch_reset()
     _sc_scratch_clear(sc)
     var clear_stash = _sc_scratch(sc, 0)
@@ -1362,12 +2088,31 @@ dfn _sc_present_impl(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, ins
     if image_count > 0 and (image_w <= 0 or image_h <= 0 or len(image_pixels) < image_w * image_h * 4):
         d.last_error = ERR_INVALID_DESC
         return false
+    if tri_count < 0 or tri_count % 3 != 0 or len(tris) < tri_count * SC_TRI_STRIDE_FLOATS:
+        d.last_error = ERR_INVALID_DESC
+        return false
+    if tri_count > 0 and sc.tri_pipeline == 0:
+        d.last_error = ERR_NO_DEVICE
+        return false
+    if not gpu_segments_tri_valid(seg_quad_ends, seg_glyph_ends, seg_tri_ends, seg_count, count, glyph_count, tri_count):
+        d.last_error = ERR_INVALID_DESC
+        return false
+    if glass_count < 0 or len(glass_instances) < glass_count * SC_GLYPH_STRIDE_FLOATS or not gpu_glass_valid(glass_quad, glass_glyph, glass_tri, glass_count, count, glyph_count, tri_count):
+        d.last_error = ERR_INVALID_DESC
+        return false
     if not _sc_write_instances(sc, instances, count, QUAD_STRIDE_FLOATS, 0):
         return false
     if not _sc_write_instances(sc, glyph_instances, glyph_count, SC_GLYPH_STRIDE_FLOATS, 1):
         return false
     if not _sc_write_instances(sc, image_instances, image_count, SC_GLYPH_STRIDE_FLOATS, 2):
         return false
+    if not _sc_write_instances(sc, tris, tri_count, SC_TRI_STRIDE_FLOATS, 3):
+        return false
+    // Glass buffer failure is not fatal: the frame falls back
+    // to the mode-7 translucent quads (counted at acquire).
+    var glass_write_ok = true
+    if glass_count > 0 and not _sc_write_instances(sc, glass_instances, glass_count, SC_GLYPH_STRIDE_FLOATS, 4):
+        glass_write_ok = false
     if glyph_count > 0 and not _sc_upload_atlas(sc, atlas_alpha, atlas_w, atlas_h, atlas_version):
         return false
     if image_count > 0 and not _sc_upload_image(sc, image_pixels, image_w, image_h, image_version):
@@ -1379,17 +2124,32 @@ dfn _sc_present_impl(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, ins
     var s_draw = sc.s_draw
     var s_viewport = sc.s_viewport
     var s_scissor = sc.s_scissor
+    // Allocate pooled glass targets before acquire: ensure
+    // device-waits-idle on realloc, and doing that between
+    // acquire and submit crashed the following
+    // vkQueuePresentKHR on lavapipe after a resize. The
+    // post-acquire ensure below then no-ops at the same size.
+    if glass_count > 0 and glass_write_ok:
+        var pre_ok = _sc_glass_ensure(sc)
+        if not pre_ok:
+            glass_write_ok = false
     var attempt = 0
     while attempt < 2:
         var idx_p = _sc_scratch(sc, 16)
         var rc = 0
         [unlock-memory-partial]:
-            rc = @call_ptr(@pfrombits(sc.s_acquire), d.device, sc.swapchain, 0 - 1, sc.acquire_sem, 0, idx_p)
+            rc = _sc_result(@call_ptr(@pfrombits(sc.s_acquire), d.device, sc.swapchain, 0 - 1, sc.acquire_sem, 0, idx_p))
         sc.last_result = rc
         if rc == VK_OUT_OF_DATE:
             if not _sc_recreate(sc, sc.width, sc.height):
                 return false
-            attempt = attempt + 1
+            // Drop this frame: presenting in the same call
+            // right after a recreate (new semaphores, glass
+            // realloc device-idle between acquire and submit)
+            // crashed vkQueuePresentKHR on lavapipe. The next
+            // present acquires from the new swapchain cleanly.
+            d.last_error = ERR_NONE
+            return true
         else:
             if rc != VK_SUCCESS and rc != VK_SUBOPTIMAL:
                 d.last_error = ERR_SUBMIT_FAILED
@@ -1398,6 +2158,16 @@ dfn _sc_present_impl(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, ins
             if idx < 0 or idx >= len(sc.framebuffers):
                 d.last_error = ERR_SUBMIT_FAILED
                 return false
+            // Decide true blur at the acquired size (a recreate
+            // above may have changed it): pooled targets
+            // (re)allocate only on size change. No panes or any
+            // failure = direct swapchain pass, fallback quads.
+            var glass_on = false
+            if glass_count > 0 and glass_write_ok and _sc_glass_ensure(sc):
+                glass_on = true
+            if glass_count > 0 and not glass_on:
+                sc.glass_fallbacks = sc.glass_fallbacks + 1
+            sc.glass_active = glass_on
             [unlock-memory-partial]:
                 rc = @call_ptr(@pfrombits(sc.s_reset_cmd), sc.cmd, 0)
             var cbbi = _sc_scratch(sc, 32)
@@ -1413,8 +2183,12 @@ dfn _sc_present_impl(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, ins
             vk_h_w32(scissor, 12, sc.height)
             var rpbi = _sc_scratch(sc, 128)
             vk_h_w32(rpbi, 0, 43)
-            vk_h_w64(rpbi, 16, sc.render_pass)
-            vk_h_w64(rpbi, 24, sc.framebuffers[idx])
+            if glass_on:
+                vk_h_w64(rpbi, 16, sc.glass_rp_clear)
+                vk_h_w64(rpbi, 24, sc.glass_fb_clear)
+            else:
+                vk_h_w64(rpbi, 16, sc.render_pass)
+                vk_h_w64(rpbi, 24, sc.framebuffers[idx])
             vk_h_w32(rpbi, 40, sc.width)
             vk_h_w32(rpbi, 44, sc.height)
             vk_h_w32(rpbi, 48, 1)
@@ -1430,35 +2204,109 @@ dfn _sc_present_impl(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, ins
                 @call_ptr(@pfrombits(d.s_cmd_begin_rp), sc.cmd, rpbi, 0)
                 @call_ptr(@pfrombits(s_viewport), sc.cmd, 0, 1, viewport)
                 @call_ptr(@pfrombits(s_scissor), sc.cmd, 0, 1, scissor)
-            if count > 0:
-                vk_h_w64(vb_arr, 0, sc.vbuffer)
-                [unlock-memory-partial]:
-                    @call_ptr(@pfrombits(s_bind_pipeline), sc.cmd, 0, sc.pipeline)
-                    @call_ptr(@pfrombits(s_bind_vb), sc.cmd, 0, 1, vb_arr, vb_off)
-                    @call_ptr(@pfrombits(s_push), sc.cmd, sc.layout, 1, 0, 8, push_data)
-                    @call_ptr(@pfrombits(s_draw), sc.cmd, 6, count, 0, 0)
-            if glyph_count > 0:
-                vk_h_w64(vb_arr, 0, sc.glyph_vbuffer)
-                var set_arr = _sc_scratch(sc, 216)
-                vk_h_w64(set_arr, 0, sc.atlas_desc_set)
-                [unlock-memory-partial]:
-                    @call_ptr(@pfrombits(s_bind_pipeline), sc.cmd, 0, sc.glyph_pipeline)
-                    @call_ptr(@pfrombits(s_bind_sets), sc.cmd, 0, sc.glyph_layout, 0, 1, set_arr, 0, 0)
-                    @call_ptr(@pfrombits(s_bind_vb), sc.cmd, 0, 1, vb_arr, vb_off)
-                    @call_ptr(@pfrombits(s_push), sc.cmd, sc.glyph_layout, 1, 0, 8, push_data)
-                    @call_ptr(@pfrombits(s_draw), sc.cmd, 6, glyph_count, 0, 0)
+            // Segmented quad/glyph/tri interleaving (range
+            // draws; remainder after the last boundary is the
+            // final iteration; seg_count 0 = quads, glyphs,
+            // tris). With true glass on, each segment's quad
+            // range additionally splits at its panes: quads
+            // before the pane, glyphs/tris declared before it
+            // (clamped to this segment, so segment occlusion
+            // still wins), snapshot copy, blurred pane in place
+            // of the skipped fallback quad, then the rest.
+            var seg_i = 0
+            var q_prev = 0
+            var g_prev = 0
+            var t_prev = 0
+            var glass_i = 0
+            var snap_layout = 0
+            while seg_i <= seg_count:
+                var q_end = count
+                var g_end = glyph_count
+                var t_end = tri_count
+                if seg_i < seg_count:
+                    q_end = seg_quad_ends[seg_i]
+                    g_end = seg_glyph_ends[seg_i]
+                    t_end = seg_tri_ends[seg_i]
+                var q_cur = q_prev
+                var g_cur = g_prev
+                var t_cur = t_prev
+                if glass_on:
+                    while glass_i < glass_count and glass_quad[glass_i] < q_end:
+                        var pane_q = glass_quad[glass_i]
+                        var pane_g = glass_glyph[glass_i]
+                        if pane_g > g_end:
+                            pane_g = g_end
+                        if pane_g < g_cur:
+                            pane_g = g_cur
+                        var pane_t = glass_tri[glass_i]
+                        if pane_t > t_end:
+                            pane_t = t_end
+                        if pane_t < t_cur:
+                            pane_t = t_cur
+                        _sc_draw_quad_range(sc, q_cur, pane_q, vb_arr, vb_off, push_data)
+                        _sc_draw_sampled_range(sc, sc.glyph_pipeline, sc.atlas_desc_set, sc.glyph_vbuffer, g_cur, pane_g, vb_arr, vb_off, push_data)
+                        _sc_draw_tri_range(sc, t_cur, pane_t, vb_arr, vb_off, push_data)
+                        // Snapshot the pane region + blur margin
+                        // and draw the pane sampling it. Region
+                        // ints are computed before any FFI call.
+                        var pbase = glass_i * SC_GLYPH_STRIDE_FLOATS
+                        var margin = int(glass_instances[pbase + 6]) + 3
+                        if margin < 3:
+                            margin = 3
+                        var x0 = int(glass_instances[pbase]) - margin
+                        var y0 = int(glass_instances[pbase + 1]) - margin
+                        var x1 = int(glass_instances[pbase] + glass_instances[pbase + 2]) + margin + 1
+                        var y1 = int(glass_instances[pbase + 1] + glass_instances[pbase + 3]) + margin + 1
+                        if x0 < 0:
+                            x0 = 0
+                        if y0 < 0:
+                            y0 = 0
+                        if x1 > sc.width:
+                            x1 = sc.width
+                        if y1 > sc.height:
+                            y1 = sc.height
+                        if x1 > x0 and y1 > y0:
+                            [unlock-memory-partial]:
+                                @call_ptr(@pfrombits(d.s_cmd_end_rp), sc.cmd)
+                            _sc_barrier(sc, sc.glass_accum, 2, 6, 1024, 4096, 256, 2048)
+                            if snap_layout == 0:
+                                _sc_barrier(sc, sc.glass_snap, 0, 7, 1, 4096, 0, 4096)
+                            else:
+                                _sc_barrier(sc, sc.glass_snap, 5, 7, 128, 4096, 32, 4096)
+                            _sc_copy_rect(sc, sc.glass_accum, 6, sc.glass_snap, 7, x0, y0, x1, y1)
+                            _sc_barrier(sc, sc.glass_snap, 7, 5, 4096, 128, 4096, 32)
+                            _sc_barrier(sc, sc.glass_accum, 6, 2, 4096, 1024, 2048, 384)
+                            snap_layout = 5
+                            vk_h_w64(rpbi, 16, sc.glass_rp_load)
+                            vk_h_w64(rpbi, 24, sc.glass_fb_load)
+                            [unlock-memory-partial]:
+                                @call_ptr(@pfrombits(d.s_cmd_begin_rp), sc.cmd, rpbi, 0)
+                                @call_ptr(@pfrombits(s_viewport), sc.cmd, 0, 1, viewport)
+                                @call_ptr(@pfrombits(s_scissor), sc.cmd, 0, 1, scissor)
+                        _sc_draw_sampled_range(sc, sc.image_pipeline, sc.glass_desc_set, sc.glass_vbuffer, glass_i, glass_i + 1, vb_arr, vb_off, push_data)
+                        q_cur = pane_q + 1
+                        g_cur = pane_g
+                        t_cur = pane_t
+                        glass_i = glass_i + 1
+                _sc_draw_quad_range(sc, q_cur, q_end, vb_arr, vb_off, push_data)
+                _sc_draw_sampled_range(sc, sc.glyph_pipeline, sc.atlas_desc_set, sc.glyph_vbuffer, g_cur, g_end, vb_arr, vb_off, push_data)
+                _sc_draw_tri_range(sc, t_cur, t_end, vb_arr, vb_off, push_data)
+                q_prev = q_end
+                g_prev = g_end
+                t_prev = t_end
+                seg_i = seg_i + 1
             if image_count > 0:
-                vk_h_w64(vb_arr, 0, sc.image_vbuffer)
-                var iset_arr = _sc_scratch(sc, 216)
-                vk_h_w64(iset_arr, 0, sc.image_desc_set)
-                [unlock-memory-partial]:
-                    @call_ptr(@pfrombits(s_bind_pipeline), sc.cmd, 0, sc.image_pipeline)
-                    @call_ptr(@pfrombits(s_bind_sets), sc.cmd, 0, sc.glyph_layout, 0, 1, iset_arr, 0, 0)
-                    @call_ptr(@pfrombits(s_bind_vb), sc.cmd, 0, 1, vb_arr, vb_off)
-                    @call_ptr(@pfrombits(s_push), sc.cmd, sc.glyph_layout, 1, 0, 8, push_data)
-                    @call_ptr(@pfrombits(s_draw), sc.cmd, 6, image_count, 0, 0)
+                _sc_draw_sampled_range(sc, sc.image_pipeline, sc.image_desc_set, sc.image_vbuffer, 0, image_count, vb_arr, vb_off, push_data)
             [unlock-memory-partial]:
                 @call_ptr(@pfrombits(d.s_cmd_end_rp), sc.cmd)
+            if glass_on:
+                // Accumulation -> acquired swapchain image,
+                // then to PRESENT_SRC for the present below.
+                _sc_barrier(sc, sc.glass_accum, 2, 6, 1024, 4096, 256, 2048)
+                _sc_barrier(sc, sc.images[idx], 0, 7, 1024, 4096, 0, 4096)
+                _sc_copy_rect(sc, sc.glass_accum, 6, sc.images[idx], 7, 0, 0, sc.width, sc.height)
+                _sc_barrier(sc, sc.images[idx], 7, VK_PRESENT_SRC, 4096, 8192, 4096, 0)
+            [unlock-memory-partial]:
                 rc = @call_ptr(@pfrombits(d.s_end_cmd), sc.cmd)
             var wait_sem = _sc_scratch(sc, 224)
             vk_h_w64(wait_sem, 0, sc.acquire_sem)
@@ -1467,7 +2315,10 @@ dfn _sc_present_impl(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, ins
             var cmd_arr = _sc_scratch(sc, 240)
             vk_h_w64(cmd_arr, 0, sc.cmd)
             var signal_sem = _sc_scratch(sc, 248)
-            vk_h_w64(signal_sem, 0, sc.render_sem)
+            var render_sem = sc.render_sem
+            if idx < len(sc.render_sems):
+                render_sem = sc.render_sems[idx]
+            vk_h_w64(signal_sem, 0, render_sem)
             var si = _sc_scratch(sc, 256)
             vk_h_w32(si, 0, 4)
             vk_h_w32(si, 16, 1)
@@ -1480,7 +2331,7 @@ dfn _sc_present_impl(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, ins
             vk_h_w32(si, 56, 1)
             [unlock-memory-partial]:
                 vk_h_w64(si, 64, @pbits(signal_sem))
-                rc = @call_ptr(@pfrombits(d.s_queue_submit), d.queue, 1, si, sc.fence)
+                rc = _sc_result(@call_ptr(@pfrombits(d.s_queue_submit), d.queue, 1, si, sc.fence))
             if rc != 0:
                 d.last_error = ERR_SUBMIT_FAILED
                 sc.last_result = rc
@@ -1497,7 +2348,9 @@ dfn _sc_present_impl(sc: VkSwapchain, bg_r: Float, bg_g: Float, bg_b: Float, ins
             [unlock-memory-partial]:
                 vk_h_w64(pi, 40, @pbits(sc_arr))
                 vk_h_w64(pi, 48, @pbits(idx_p))
-                rc = @call_ptr(@pfrombits(sc.s_present), d.queue, pi)
+            vk_h_w64(pi, 56, 0)
+            [unlock-memory-partial]:
+                rc = _sc_result(@call_ptr(@pfrombits(sc.s_present), d.queue, pi))
             sc.last_result = rc
             // exact fence: frame fully done before the next reuse
             var fence_arr = _sc_scratch(sc, 424)
@@ -1526,6 +2379,42 @@ dfn vk_swapchain_close(sc: VkSwapchain) -> Unit:
         return
     [unlock-memory-partial]:
         @call_ptr(@pfrombits(d.s_device_wait_idle), d.device)
+    var gi = 0
+    while gi < len(sc.retired_glass_fbs):
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(d.s_destroy_framebuffer), d.device, sc.retired_glass_fbs[gi], 0)
+        gi = gi + 1
+    gi = 0
+    while gi < len(sc.retired_glass_views):
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(d.s_destroy_image_view), d.device, sc.retired_glass_views[gi], 0)
+        gi = gi + 1
+    gi = 0
+    while gi < len(sc.retired_glass_images):
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(d.s_destroy_image), d.device, sc.retired_glass_images[gi], 0)
+        gi = gi + 1
+    gi = 0
+    while gi < len(sc.retired_glass_mems):
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(d.s_free_mem), d.device, sc.retired_glass_mems[gi], 0)
+        gi = gi + 1
+    _sc_glass_destroy_targets(sc)
+    if sc.glass_rp_clear != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(d.s_destroy_render_pass), d.device, sc.glass_rp_clear, 0)
+    if sc.glass_rp_load != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(d.s_destroy_render_pass), d.device, sc.glass_rp_load, 0)
+    if sc.glass_vbuffer != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(d.s_destroy_buffer), d.device, sc.glass_vbuffer, 0)
+            @call_ptr(@pfrombits(d.s_free_mem), d.device, sc.glass_vb_mem, 0)
+    var rci = 0
+    while rci < len(sc.retired_swapchains):
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(sc.s_destroy_sc), d.device, sc.retired_swapchains[rci], 0)
+        rci = rci + 1
     _sc_destroy_images(sc)
     var s_destroy_pipeline = _sc_sym(sc, "vkDestroyPipeline")
     var s_destroy_layout = _sc_sym(sc, "vkDestroyPipelineLayout")
@@ -1534,6 +2423,14 @@ dfn vk_swapchain_close(sc: VkSwapchain) -> Unit:
     var s_destroy_desc_pool = _sc_sym(sc, "vkDestroyDescriptorPool")
     [unlock-memory-partial]:
         @call_ptr(@pfrombits(sc.s_destroy_sem), d.device, sc.acquire_sem, 0)
+        var si2 = 0
+        while si2 < len(sc.render_sems):
+            @call_ptr(@pfrombits(sc.s_destroy_sem), d.device, sc.render_sems[si2], 0)
+            si2 = si2 + 1
+        si2 = 0
+        while si2 < len(sc.retired_sems):
+            @call_ptr(@pfrombits(sc.s_destroy_sem), d.device, sc.retired_sems[si2], 0)
+            si2 = si2 + 1
         @call_ptr(@pfrombits(sc.s_destroy_sem), d.device, sc.render_sem, 0)
         @call_ptr(@pfrombits(d.s_destroy_fence), d.device, sc.fence, 0)
         @call_ptr(@pfrombits(d.s_destroy_cmd_pool), d.device, sc.pool, 0)
@@ -1541,6 +2438,7 @@ dfn vk_swapchain_close(sc: VkSwapchain) -> Unit:
         @call_ptr(@pfrombits(s_destroy_layout), d.device, sc.layout, 0)
         @call_ptr(@pfrombits(s_destroy_pipeline), d.device, sc.glyph_pipeline, 0)
         @call_ptr(@pfrombits(s_destroy_pipeline), d.device, sc.image_pipeline, 0)
+        @call_ptr(@pfrombits(s_destroy_pipeline), d.device, sc.tri_pipeline, 0)
         @call_ptr(@pfrombits(s_destroy_layout), d.device, sc.glyph_layout, 0)
         @call_ptr(@pfrombits(s_destroy_desc_pool), d.device, sc.atlas_desc_pool, 0)
         @call_ptr(@pfrombits(s_destroy_dsl), d.device, sc.atlas_dsl, 0)
@@ -1572,5 +2470,9 @@ dfn vk_swapchain_close(sc: VkSwapchain) -> Unit:
         [unlock-memory-partial]:
             @call_ptr(@pfrombits(d.s_destroy_buffer), d.device, sc.image_vbuffer, 0)
             @call_ptr(@pfrombits(d.s_free_mem), d.device, sc.image_vb_mem, 0)
+    if sc.tri_vbuffer != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(d.s_destroy_buffer), d.device, sc.tri_vbuffer, 0)
+            @call_ptr(@pfrombits(d.s_free_mem), d.device, sc.tri_vb_mem, 0)
     sc.swapchain = 0
     vk_close(d)

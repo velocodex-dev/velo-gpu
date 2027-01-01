@@ -119,6 +119,193 @@ dfn gpu_copy_pitch(width: Int, fmt: Int) -> Int:
         return 0 - 1
     return gpu_align_up(width * bpp, 4)
 
+// ---- ordered segments (quad/glyph interleaving) ----
+// A segmented present takes seg_count paint-order boundaries as
+// parallel arrays: segment i ends at quad seg_quad_ends[i] and
+// glyph seg_glyph_ends[i] (exclusive). The backend draws
+// quads[0..q1], glyphs[0..g1], quads[q1..q2], glyphs[g1..g2],
+// ..., then the remainder, so a later quad (dialog) covers
+// glyphs declared before the boundary instead of every glyph
+// landing over every quad. seg_count 0 is the historical
+// all-quads-then-all-glyphs order. The arrays may be longer
+// than seg_count (capacity buffers); only the first seg_count
+// entries are read. Boundaries must be monotonic and within
+// the lane counts; anything else fails closed with
+// ERR_INVALID_DESC at the present call. The image lane is not
+// segmented (drawn last). The triangle lane joined the
+// segments 2026-12-31 (gpu_segments_tri_valid): boundaries
+// also carry tri vertex ends and each segment draws its tris
+// after its glyphs, so overlays cover earlier icons.
+dfn gpu_segments_valid(seg_quad_ends: [Int], seg_glyph_ends: [Int], seg_count: Int, quad_count: Int, glyph_count: Int) -> Bool:
+    if seg_count < 0:
+        return false
+    if len(seg_quad_ends) < seg_count or len(seg_glyph_ends) < seg_count:
+        return false
+    var prev_q = 0
+    var prev_g = 0
+    var i = 0
+    while i < seg_count:
+        var q_end = seg_quad_ends[i]
+        var g_end = seg_glyph_ends[i]
+        if q_end < prev_q or q_end > quad_count:
+            return false
+        if g_end < prev_g or g_end > glyph_count:
+            return false
+        prev_q = q_end
+        prev_g = g_end
+        i = i + 1
+    return true
+
+dfn gpu_segments_tri_valid(seg_quad_ends: [Int], seg_glyph_ends: [Int], seg_tri_ends: [Int], seg_count: Int, quad_count: Int, glyph_count: Int, tri_count: Int) -> Bool:
+    if not gpu_segments_valid(seg_quad_ends, seg_glyph_ends, seg_count, quad_count, glyph_count):
+        return false
+    if len(seg_tri_ends) < seg_count:
+        return false
+    var prev_t = 0
+    var i = 0
+    while i < seg_count:
+        var t_end = seg_tri_ends[i]
+        if t_end < prev_t or t_end > tri_count:
+            return false
+        prev_t = t_end
+        i = i + 1
+    return true
+
+// ---- backdrop-blur glass panes (phase 33 live present) ----
+//
+// A glass present carries, per pane, the 16-float image-lane
+// instance (rect, radius/border/blur/-1, tint, clip rect; see
+// velo-ui frame_glass_instances) plus three split points in
+// declaration order: the quad-lane index of the pane's mode-7
+// fallback quad, and the glyph / tri-vertex counts declared
+// before the pane. A true-blur presenter draws lanes in
+// segment order, splitting each segment's quad range at the
+// fallback quad (skipping it), flushing glyphs/tris declared
+// before the pane into the backdrop, snapshotting, then
+// drawing the pane sampling the blurred snapshot. Panes are
+// in declaration order, so quad indices strictly increase and
+// glyph/tri splits never decrease.
+dfn gpu_glass_valid(glass_quad: [Int], glass_glyph: [Int], glass_tri: [Int], glass_count: Int, quad_count: Int, glyph_count: Int, tri_count: Int) -> Bool:
+    if glass_count < 0:
+        return false
+    if len(glass_quad) < glass_count or len(glass_glyph) < glass_count or len(glass_tri) < glass_count:
+        return false
+    var prev_q = 0 - 1
+    var prev_g = 0
+    var prev_t = 0
+    var i = 0
+    while i < glass_count:
+        var q = glass_quad[i]
+        var g = glass_glyph[i]
+        var t = glass_tri[i]
+        if q <= prev_q or q >= quad_count:
+            return false
+        if g < prev_g or g > glyph_count:
+            return false
+        if t < prev_t or t > tri_count:
+            return false
+        prev_q = q
+        prev_g = g
+        prev_t = t
+        i = i + 1
+    return true
+
+// ---- triangle lane vertex format ----
+//
+// One vertex = pos(x,y) color(r,g,b,a) clip(x,y,w,h)
+// edge(d0,d1,d2), TRI_LANE_STRIDE_FLOATS floats, triangle
+// list. edge i is the signed distance in px from this vertex
+// to the original edge line opposite vertex i (positive
+// inside); signed distance to a line is affine, so the
+// fragment shader interpolates exact edge distances and
+// derives analytic AA coverage from the nearest one. The
+// producer expands each vertex outward by 1px (miter clamped
+// to 4px at acute corners, where the ramp may clip at the
+// tip only) so the outside half of the coverage ramp has
+// raster area. Expansion and distances are producer work:
+// a vertex shader sees only its own vertex, so neither is
+// derivable on the GPU. tri_lane_expand is that producer
+// step, shared by every host that feeds the lane; hosts
+// must not hand-assemble vertices. A degenerate (zero-area)
+// triangle passes through unexpanded with huge distances,
+// i.e. hard-edged at full coverage, as before AA existed.
+const TRI_LANE_STRIDE_FLOATS = 13
+
+dfn _tri_inward_normal(px: Float, py: Float, qx: Float, qy: Float, rx: Float, ry: Float) -> (Float, Float):
+    var dx = qx - px
+    var dy = qy - py
+    var elen = @sqrt(dx * dx + dy * dy)
+    if elen < 0.000000001:
+        return (0.0, 0.0)
+    var nx = (0.0 - dy) / elen
+    var ny = dx / elen
+    if nx * (rx - px) + ny * (ry - py) < 0.0:
+        nx = 0.0 - nx
+        ny = 0.0 - ny
+    return (nx, ny)
+
+dfn _tri_expand_vertex(vx: Float, vy: Float, nax: Float, nay: Float, nbx: Float, nby: Float) -> (Float, Float):
+    // Offset u with na.u = nb.u = -1 (1px outside both edge
+    // lines meeting at this vertex), miter clamped to 4px.
+    var det = nax * nby - nay * nbx
+    if det < 0.000001 and det > 0.0 - 0.000001:
+        return (vx, vy)
+    var ux = (nay - nby) / det
+    var uy = (nbx - nax) / det
+    var ulen = @sqrt(ux * ux + uy * uy)
+    if ulen > 4.0:
+        ux = ux * 4.0 / ulen
+        uy = uy * 4.0 / ulen
+    return (vx + ux, vy + uy)
+
+// Write the 39 expanded floats into out[base..base+39]
+// (caller-owned capacity buffer, grown by the caller). This
+// is the per-frame path: tri_lane_expand returning a fresh
+// array per triangle leaked ~1.3 kB/triangle/frame under the
+// BUG-11 arena pattern (measured 2026-12-31: 528 tris/frame
+// grew RSS ~685 MB per 1000 frames), so frame builders must
+// expand straight into their reused lane buffer.
+dfn _tri_write_vertex(out: [Float], o: Int, vx: Float, vy: Float, r: Float, g: Float, b: Float, a: Float, clip_x: Float, clip_y: Float, clip_w: Float, clip_h: Float, d0: Float, d1: Float, d2: Float) -> Unit:
+    out[o] = vx
+    out[o + 1] = vy
+    out[o + 2] = r
+    out[o + 3] = g
+    out[o + 4] = b
+    out[o + 5] = a
+    out[o + 6] = clip_x
+    out[o + 7] = clip_y
+    out[o + 8] = clip_w
+    out[o + 9] = clip_h
+    out[o + 10] = d0
+    out[o + 11] = d1
+    out[o + 12] = d2
+    return
+
+dfn tri_lane_expand_into(out: [Float], base: Int, x1: Float, y1: Float, x2: Float, y2: Float, x3: Float, y3: Float, r: Float, g: Float, b: Float, a: Float, clip_x: Float, clip_y: Float, clip_w: Float, clip_h: Float) -> Unit:
+    var area2 = (x2 - x1) * (y3 - y1) - (y2 - y1) * (x3 - x1)
+    if area2 < 0.000001 and area2 > 0.0 - 0.000001:
+        _tri_write_vertex(out, base, x1, y1, r, g, b, a, clip_x, clip_y, clip_w, clip_h, 1000.0, 1000.0, 1000.0)
+        _tri_write_vertex(out, base + TRI_LANE_STRIDE_FLOATS, x2, y2, r, g, b, a, clip_x, clip_y, clip_w, clip_h, 1000.0, 1000.0, 1000.0)
+        _tri_write_vertex(out, base + 2 * TRI_LANE_STRIDE_FLOATS, x3, y3, r, g, b, a, clip_x, clip_y, clip_w, clip_h, 1000.0, 1000.0, 1000.0)
+        return
+    var n0 = _tri_inward_normal(x2, y2, x3, y3, x1, y1)
+    var n1 = _tri_inward_normal(x3, y3, x1, y1, x2, y2)
+    var n2 = _tri_inward_normal(x1, y1, x2, y2, x3, y3)
+    var va = _tri_expand_vertex(x1, y1, n1.0, n1.1, n2.0, n2.1)
+    var vb = _tri_expand_vertex(x2, y2, n2.0, n2.1, n0.0, n0.1)
+    var vc = _tri_expand_vertex(x3, y3, n0.0, n0.1, n1.0, n1.1)
+    _tri_write_vertex(out, base, va.0, va.1, r, g, b, a, clip_x, clip_y, clip_w, clip_h, n0.0 * (va.0 - x2) + n0.1 * (va.1 - y2), n1.0 * (va.0 - x3) + n1.1 * (va.1 - y3), n2.0 * (va.0 - x1) + n2.1 * (va.1 - y1))
+    _tri_write_vertex(out, base + TRI_LANE_STRIDE_FLOATS, vb.0, vb.1, r, g, b, a, clip_x, clip_y, clip_w, clip_h, n0.0 * (vb.0 - x2) + n0.1 * (vb.1 - y2), n1.0 * (vb.0 - x3) + n1.1 * (vb.1 - y3), n2.0 * (vb.0 - x1) + n2.1 * (vb.1 - y1))
+    _tri_write_vertex(out, base + 2 * TRI_LANE_STRIDE_FLOATS, vc.0, vc.1, r, g, b, a, clip_x, clip_y, clip_w, clip_h, n0.0 * (vc.0 - x2) + n0.1 * (vc.1 - y2), n1.0 * (vc.0 - x3) + n1.1 * (vc.1 - y3), n2.0 * (vc.0 - x1) + n2.1 * (vc.1 - y1))
+    return
+
+// Allocating convenience wrapper (tests, one-off scenes).
+// Per-frame builders use tri_lane_expand_into.
+dfn tri_lane_expand(x1: Float, y1: Float, x2: Float, y2: Float, x3: Float, y3: Float, r: Float, g: Float, b: Float, a: Float, clip_x: Float, clip_y: Float, clip_w: Float, clip_h: Float) -> [Float]:
+    var out = make_array(3 * TRI_LANE_STRIDE_FLOATS, 0.0)
+    tri_lane_expand_into(out, 0, x1, y1, x2, y2, x3, y3, r, g, b, a, clip_x, clip_y, clip_w, clip_h)
+    return out
+
 // ---- descriptor validation (before any device exists) ----
 dfn gpu_validate_buffer(size: Int, usage: Int, memory: Int) -> Int:
     if size <= 0:

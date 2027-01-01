@@ -7,9 +7,12 @@
 // from shaders/*.vert|frag); no shader compiler, no C shim, no
 // link-time Vulkan at runtime.
 //
-// Quad instance = 10 floats: rect(x,y,w,h) color(r,g,b,a) radius pad.
-// Glyph instance = 12 floats: rect(x,y,w,h) uv(u0,v0,u1,v1)
-// color(r,g,b,a). Colors are sRGB 0..1 (linearized in shader, sRGB attachment), geometry in pixels,
+// Quad instance = 22 floats: rect(x,y,w,h) color(r,g,b,a)
+// misc(radius,mode) color2(r,g,b,a)
+// params(border_w,blur,angle,clip_radius)
+// clip(x,y,w,h); clip w or h <= 0 means no clip.
+// Glyph instance = 16 floats: rect(x,y,w,h) uv(u0,v0,u1,v1)
+// color(r,g,b,a) clip(x,y,w,h). Colors are sRGB 0..1 (linearized in shader, sRGB attachment), geometry in pixels,
 // viewport as push constants. The atlas alpha is uploaded through
 // a staging buffer with explicit layout barriers
 // (UNDEFINED -> TRANSFER_DST -> SHADER_READ_ONLY) before the pass.
@@ -18,8 +21,15 @@ import "vulkan.velo"
 import "vulkan_quad.velo"
 import "quad_spirv.velo"
 import "glyph_spirv.velo"
+import "image_spirv.velo"
+import "tri_spirv.velo"
 
-const GLYPH_STRIDE_FLOATS = 12
+const GLYPH_STRIDE_FLOATS = 16
+// Triangle lane vertex (phase 11): pos(x,y) color(r,g,b,a)
+// clip(x,y,w,h) edge(d0,d1,d2), per-vertex, triangle list.
+// edge carries producer-expanded signed edge distances for
+// analytic AA; see tri_lane_expand in gpu.velo.
+const TRI_STRIDE_FLOATS = TRI_LANE_STRIDE_FLOATS
 
 dfn _vg_sym(d: VkGpu, name: Str) -> Int:
     return vk_h_sym(d.lib, name)
@@ -96,7 +106,7 @@ dfn _vg_write_bytes(d: VkGpu, mem: Int, data: [Int], count: Int) -> Bool:
 // One instanced graphics pipeline over the shared render pass:
 // three instanced attributes (formats/offsets per lane), alpha
 // blend, viewport state baked for (width, height). 0 on failure.
-dfn _vg_pipeline(d: VkGpu, s_create: Int, vert_mod: Int, frag_mod: Int, layout: Int, rpass: Int, width: Int, height: Int, stride_floats: Int, formats: [Int], offsets: [Int]) -> Int:
+dfn _vg_pipeline(d: VkGpu, s_create: Int, vert_mod: Int, frag_mod: Int, layout: Int, rpass: Int, width: Int, height: Int, stride_floats: Int, formats: [Int], offsets: [Int], input_rate: Int) -> Int:
     var main_name = vk_h_zero(8)
     [unlock-memory-partial]:
         @store_u8(@pfrombits(@pbits(main_name) + 0), 109)
@@ -116,10 +126,10 @@ dfn _vg_pipeline(d: VkGpu, s_create: Int, vert_mod: Int, frag_mod: Int, layout: 
         vk_h_w64(stages, 80, @pbits(main_name))
     var binding = vk_h_zero(12)
     vk_h_w32(binding, 4, stride_floats * 4)
-    vk_h_w32(binding, 8, 1)
-    var attrs = vk_h_zero(48)
+    vk_h_w32(binding, 8, input_rate)
+    var attrs = vk_h_zero(16 * len(formats))
     var ai = 0
-    while ai < 3:
+    while ai < len(formats):
         vk_h_w32(attrs, 16 * ai, ai)
         vk_h_w32(attrs, 16 * ai + 8, formats[ai])
         vk_h_w32(attrs, 16 * ai + 12, offsets[ai])
@@ -129,7 +139,7 @@ dfn _vg_pipeline(d: VkGpu, s_create: Int, vert_mod: Int, frag_mod: Int, layout: 
     vk_h_w32(vinput, 20, 1)
     [unlock-memory-partial]:
         vk_h_w64(vinput, 24, @pbits(binding))
-    vk_h_w32(vinput, 32, 3)
+    vk_h_w32(vinput, 32, len(formats))
     [unlock-memory-partial]:
         vk_h_w64(vinput, 40, @pbits(attrs))
     var iasm = vk_h_zero(32)
@@ -197,6 +207,54 @@ dfn _vg_pipeline(d: VkGpu, s_create: Int, vert_mod: Int, frag_mod: Int, layout: 
 // Either lane may be empty. Empty array + last_error on failure
 // (fail-closed, never a panic on the contract surface).
 dfn vk_draw_quads_glyphs(d: VkGpu, width: Int, height: Int, bg_r: Float, bg_g: Float, bg_b: Float, quad_instances: [Float], quad_count: Int, glyph_instances: [Float], glyph_count: Int, atlas_alpha: [Int], atlas_w: Int, atlas_h: Int) -> [Int]:
+    var no_images = make_array(0, 0.0)
+    var no_pixels = make_array(0, 0)
+    var no_segs = make_array(0, 0)
+    return _vk_draw_lanes(d, width, height, bg_r, bg_g, bg_b, quad_instances, quad_count, glyph_instances, glyph_count, atlas_alpha, atlas_w, atlas_h, no_images, 0, no_pixels, 0, 0, 0, no_images, 0, no_segs, no_segs, no_segs, 0)
+
+// vk_draw_quads_glyphs_images adds the image lane, drawn last:
+// `image_count` 16-float instances (rect uv color clip) sampling
+// one RGBA8 sRGB texture (image_pixels row-major RGBA bytes,
+// image_w x image_h). Same offscreen contract as above; any lane
+// may be empty.
+dfn vk_draw_quads_glyphs_images(d: VkGpu, width: Int, height: Int, bg_r: Float, bg_g: Float, bg_b: Float, quad_instances: [Float], quad_count: Int, glyph_instances: [Float], glyph_count: Int, atlas_alpha: [Int], atlas_w: Int, atlas_h: Int, image_instances: [Float], image_count: Int, image_pixels: [Int], image_w: Int, image_h: Int) -> [Int]:
+    var no_tris = make_array(0, 0.0)
+    var no_segs = make_array(0, 0)
+    return _vk_draw_lanes(d, width, height, bg_r, bg_g, bg_b, quad_instances, quad_count, glyph_instances, glyph_count, atlas_alpha, atlas_w, atlas_h, image_instances, image_count, image_pixels, image_w, image_h, 0, no_tris, 0, no_segs, no_segs, no_segs, 0)
+
+// Phase 11 extended lanes: order 0 draws quads, glyphs, images,
+// triangles; order 1 draws images first (the glass composite
+// pass: sharp backdrop + blurred glass image instances, then
+// foreground quads/glyphs/triangles over them). tri_count is a
+// vertex count (multiple of 3), TRI_STRIDE_FLOATS per vertex.
+dfn vk_draw_lanes_ex(d: VkGpu, width: Int, height: Int, bg_r: Float, bg_g: Float, bg_b: Float, quad_instances: [Float], quad_count: Int, glyph_instances: [Float], glyph_count: Int, atlas_alpha: [Int], atlas_w: Int, atlas_h: Int, image_instances: [Float], image_count: Int, image_pixels: [Int], image_w: Int, image_h: Int, order: Int, tri_instances: [Float], tri_count: Int) -> [Int]:
+    var no_segs = make_array(0, 0)
+    return _vk_draw_lanes(d, width, height, bg_r, bg_g, bg_b, quad_instances, quad_count, glyph_instances, glyph_count, atlas_alpha, atlas_w, atlas_h, image_instances, image_count, image_pixels, image_w, image_h, order, tri_instances, tri_count, no_segs, no_segs, no_segs, 0)
+
+// Segmented lanes: quads/glyphs/tris interleaved per boundary
+// (gpu_segments_tri_valid in gpu.velo for the contract), so a
+// quad declared after a boundary covers glyphs and icons
+// declared before it; each segment draws its tris after its
+// glyphs. Image lane still last (order 0) or first (order 1,
+// glass). seg_count 0 draws exactly like vk_draw_lanes_ex,
+// triangles last after the image lane.
+dfn vk_draw_lanes_segmented(d: VkGpu, width: Int, height: Int, bg_r: Float, bg_g: Float, bg_b: Float, quad_instances: [Float], quad_count: Int, glyph_instances: [Float], glyph_count: Int, atlas_alpha: [Int], atlas_w: Int, atlas_h: Int, image_instances: [Float], image_count: Int, image_pixels: [Int], image_w: Int, image_h: Int, order: Int, tri_instances: [Float], tri_count: Int, seg_quad_ends: [Int], seg_glyph_ends: [Int], seg_tri_ends: [Int], seg_count: Int) -> [Int]:
+    return _vk_draw_lanes(d, width, height, bg_r, bg_g, bg_b, quad_instances, quad_count, glyph_instances, glyph_count, atlas_alpha, atlas_w, atlas_h, image_instances, image_count, image_pixels, image_w, image_h, order, tri_instances, tri_count, seg_quad_ends, seg_glyph_ends, seg_tri_ends, seg_count)
+
+// vk_draw_quads_glyphs with segment boundaries: the headless
+// counterpart of the segmented swapchain present.
+dfn vk_draw_quads_glyphs_segmented(d: VkGpu, width: Int, height: Int, bg_r: Float, bg_g: Float, bg_b: Float, quad_instances: [Float], quad_count: Int, glyph_instances: [Float], glyph_count: Int, atlas_alpha: [Int], atlas_w: Int, atlas_h: Int, seg_quad_ends: [Int], seg_glyph_ends: [Int], seg_count: Int) -> [Int]:
+    var no_images = make_array(0, 0.0)
+    var no_pixels = make_array(0, 0)
+    // no tri lane: tri ends are all 0, one per boundary, so
+    // gpu_segments_tri_valid sees a full-length array
+    var tri_end_count = seg_count
+    if tri_end_count < 0:
+        tri_end_count = 0
+    var no_tri_ends = make_array(tri_end_count, 0)
+    return _vk_draw_lanes(d, width, height, bg_r, bg_g, bg_b, quad_instances, quad_count, glyph_instances, glyph_count, atlas_alpha, atlas_w, atlas_h, no_images, 0, no_pixels, 0, 0, 0, no_images, 0, seg_quad_ends, seg_glyph_ends, no_tri_ends, seg_count)
+
+dfn _vk_draw_lanes(d: VkGpu, width: Int, height: Int, bg_r: Float, bg_g: Float, bg_b: Float, quad_instances: [Float], quad_count: Int, glyph_instances: [Float], glyph_count: Int, atlas_alpha: [Int], atlas_w: Int, atlas_h: Int, image_instances: [Float], image_count: Int, image_pixels: [Int], image_w: Int, image_h: Int, order: Int, tri_instances: [Float], tri_count: Int, seg_quad_ends: [Int], seg_glyph_ends: [Int], seg_tri_ends: [Int], seg_count: Int) -> [Int]:
     vk_h_scratch_reset()
     // Stash clear color in heap memory up front: Float parameters
     // are not reliably preserved across the many FFI calls below.
@@ -210,13 +268,19 @@ dfn vk_draw_quads_glyphs(d: VkGpu, width: Int, height: Int, bg_r: Float, bg_g: F
     if d.device == 0:
         d.last_error = ERR_NO_DEVICE
         return empty
-    if width <= 0 or height <= 0 or quad_count < 0 or glyph_count < 0:
+    if width <= 0 or height <= 0 or quad_count < 0 or glyph_count < 0 or image_count < 0 or tri_count < 0:
         d.last_error = ERR_INVALID_DESC
         return empty
-    if len(quad_instances) < quad_count * QUAD_STRIDE_FLOATS or len(glyph_instances) < glyph_count * GLYPH_STRIDE_FLOATS:
+    if len(quad_instances) < quad_count * QUAD_STRIDE_FLOATS or len(glyph_instances) < glyph_count * GLYPH_STRIDE_FLOATS or len(image_instances) < image_count * GLYPH_STRIDE_FLOATS or len(tri_instances) < tri_count * TRI_STRIDE_FLOATS:
         d.last_error = ERR_INVALID_DESC
         return empty
     if glyph_count > 0 and (atlas_w <= 0 or atlas_h <= 0 or len(atlas_alpha) < atlas_w * atlas_h):
+        d.last_error = ERR_INVALID_DESC
+        return empty
+    if image_count > 0 and (image_w <= 0 or image_h <= 0 or len(image_pixels) < image_w * image_h * 4):
+        d.last_error = ERR_INVALID_DESC
+        return empty
+    if not gpu_segments_tri_valid(seg_quad_ends, seg_glyph_ends, seg_tri_ends, seg_count, quad_count, glyph_count, tri_count):
         d.last_error = ERR_INVALID_DESC
         return empty
     var s_shader = _vg_sym(d, "vkCreateShaderModule")
@@ -359,6 +423,27 @@ dfn vk_draw_quads_glyphs(d: VkGpu, width: Int, height: Int, bg_r: Float, bg_g: F
     if staging.0 == 0 or not _vg_write_bytes(d, staging.1, atlas_alpha, atlas_w * atlas_h):
         d.last_error = ERR_OUT_OF_MEMORY
         return empty
+    var image_vb_size = image_count * GLYPH_STRIDE_FLOATS * 4
+    if image_vb_size <= 0:
+        image_vb_size = 4
+    var image_vb = _vg_host_buffer(d, image_vb_size, 128)
+    if image_vb.0 == 0 or not _vg_write_floats(d, image_vb.1, image_instances, image_count * GLYPH_STRIDE_FLOATS):
+        d.last_error = ERR_OUT_OF_MEMORY
+        return empty
+    var image_size = image_w * image_h * 4
+    if image_size <= 0:
+        image_size = 4
+    var image_staging = _vg_host_buffer(d, image_size, 1)
+    if image_staging.0 == 0 or not _vg_write_bytes(d, image_staging.1, image_pixels, image_w * image_h * 4):
+        d.last_error = ERR_OUT_OF_MEMORY
+        return empty
+    var tri_vb_size = tri_count * TRI_STRIDE_FLOATS * 4
+    if tri_vb_size <= 0:
+        tri_vb_size = 4
+    var tri_vb = _vg_host_buffer(d, tri_vb_size, 128)
+    if tri_vb.0 == 0 or not _vg_write_floats(d, tri_vb.1, tri_instances, tri_count * TRI_STRIDE_FLOATS):
+        d.last_error = ERR_OUT_OF_MEMORY
+        return empty
     // ---- atlas image: R8_UNORM (9), sampled + transfer dst ----
     var aw = atlas_w
     var ah = atlas_h
@@ -404,6 +489,51 @@ dfn vk_draw_quads_glyphs(d: VkGpu, width: Int, height: Int, bg_r: Float, bg_g: F
     [unlock-memory-partial]:
         rc = @call_ptr(@pfrombits(d.s_create_image_view), d.device, aivci, 0, out)
     var atlas_view = vk_h_r64(out, 0)
+    // ---- image texture: R8G8B8A8_SRGB (43), sampled + transfer dst ----
+    var iw = image_w
+    var ih = image_h
+    if iw <= 0:
+        iw = 1
+    if ih <= 0:
+        ih = 1
+    var iici = vk_h_zero(88)
+    vk_h_w32(iici, 0, 14)
+    vk_h_w32(iici, 20, 1)
+    vk_h_w32(iici, 24, 43)
+    vk_h_w32(iici, 28, iw)
+    vk_h_w32(iici, 32, ih)
+    vk_h_w32(iici, 36, 1)
+    vk_h_w32(iici, 40, 1)
+    vk_h_w32(iici, 44, 1)
+    vk_h_w32(iici, 48, 1)
+    vk_h_w32(iici, 56, 6)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_image), d.device, iici, 0, out)
+    if rc != 0:
+        d.last_error = ERR_OUT_OF_MEMORY
+        return empty
+    var image_tex = vk_h_r64(out, 0)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(d.s_image_mem_req), d.device, image_tex, req)
+    var image_type = vk_h_mem_type(d, vk_h_r32(req, 16), 1)
+    if image_type < 0:
+        image_type = vk_h_mem_type(d, vk_h_r32(req, 16), 0)
+    var image_mem = vk_h_alloc(d, vk_h_r64(req, 0), image_type)
+    if image_mem == 0:
+        return empty
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_bind_image_mem), d.device, image_tex, image_mem, 0)
+    var iivci = vk_h_zero(80)
+    vk_h_w32(iivci, 0, 15)
+    vk_h_w64(iivci, 24, image_tex)
+    vk_h_w32(iivci, 32, 1)
+    vk_h_w32(iivci, 36, 43)
+    vk_h_w32(iivci, 56, 1)
+    vk_h_w32(iivci, 64, 1)
+    vk_h_w32(iivci, 72, 1)
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(d.s_create_image_view), d.device, iivci, 0, out)
+    var image_view = vk_h_r64(out, 0)
     // sampler: linear, clamp-to-edge (the atlas gutter keeps linear
     // filtering from bleeding a neighbouring glyph)
     var sci = vk_h_zero(80)
@@ -438,10 +568,10 @@ dfn vk_draw_quads_glyphs(d: VkGpu, width: Int, height: Int, bg_r: Float, bg_g: F
     var dsl = vk_h_r64(out, 0)
     var pool_size = vk_h_zero(8)
     vk_h_w32(pool_size, 0, 1)
-    vk_h_w32(pool_size, 4, 1)
+    vk_h_w32(pool_size, 4, 2)
     var pool_ci = vk_h_zero(40)
     vk_h_w32(pool_ci, 0, 33)
-    vk_h_w32(pool_ci, 20, 1)
+    vk_h_w32(pool_ci, 20, 2)
     vk_h_w32(pool_ci, 24, 1)
     [unlock-memory-partial]:
         vk_h_w64(pool_ci, 32, @pbits(pool_size))
@@ -451,15 +581,16 @@ dfn vk_draw_quads_glyphs(d: VkGpu, width: Int, height: Int, bg_r: Float, bg_g: F
         d.last_error = ERR_SUBMIT_FAILED
         return empty
     var desc_pool = vk_h_r64(out, 0)
-    var dsl_arr = vk_h_zero(8)
+    var dsl_arr = vk_h_zero(16)
     vk_h_w64(dsl_arr, 0, dsl)
+    vk_h_w64(dsl_arr, 8, dsl)
     var set_ai = vk_h_zero(40)
     vk_h_w32(set_ai, 0, 34)
     vk_h_w64(set_ai, 16, desc_pool)
-    vk_h_w32(set_ai, 24, 1)
+    vk_h_w32(set_ai, 24, 2)
     [unlock-memory-partial]:
         vk_h_w64(set_ai, 32, @pbits(dsl_arr))
-    var set_arr = vk_h_zero(8)
+    var set_arr = vk_h_zero(16)
     [unlock-memory-partial]:
         rc = @call_ptr(@pfrombits(s_alloc_sets), d.device, set_ai, set_arr)
     if rc != 0:
@@ -478,6 +609,21 @@ dfn vk_draw_quads_glyphs(d: VkGpu, width: Int, height: Int, bg_r: Float, bg_g: F
     [unlock-memory-partial]:
         vk_h_w64(write_set, 40, @pbits(image_info))
         @call_ptr(@pfrombits(s_update_sets), d.device, 1, write_set, 0, 0)
+    var image_desc_set = vk_h_r64(set_arr, 8)
+    var image_info2 = vk_h_zero(24)
+    vk_h_w64(image_info2, 0, sampler)
+    vk_h_w64(image_info2, 8, image_view)
+    vk_h_w32(image_info2, 16, 5)
+    var write_set2 = vk_h_zero(64)
+    vk_h_w32(write_set2, 0, 35)
+    vk_h_w64(write_set2, 16, image_desc_set)
+    vk_h_w32(write_set2, 32, 1)
+    vk_h_w32(write_set2, 36, 1)
+    [unlock-memory-partial]:
+        vk_h_w64(write_set2, 40, @pbits(image_info2))
+        @call_ptr(@pfrombits(s_update_sets), d.device, 1, write_set2, 0, 0)
+    var image_set_arr = vk_h_zero(8)
+    vk_h_w64(image_set_arr, 0, image_desc_set)
     // ---- pipeline layouts + pipelines ----
     var push_range = vk_h_zero(12)
     vk_h_w32(push_range, 0, 1)
@@ -505,12 +651,18 @@ dfn vk_draw_quads_glyphs(d: VkGpu, width: Int, height: Int, bg_r: Float, bg_g: F
     var quad_frag = vk_shader_module(d, s_shader, quad_frag_spirv())
     var glyph_vert = vk_shader_module(d, s_shader, glyph_vert_spirv())
     var glyph_frag = vk_shader_module(d, s_shader, glyph_frag_spirv())
-    if quad_vert == 0 or quad_frag == 0 or glyph_vert == 0 or glyph_frag == 0:
+    var image_vert = vk_shader_module(d, s_shader, image_vert_spirv())
+    var image_frag = vk_shader_module(d, s_shader, image_frag_spirv())
+    var tri_vert = vk_shader_module(d, s_shader, tri_vert_spirv())
+    var tri_frag = vk_shader_module(d, s_shader, tri_frag_spirv())
+    if quad_vert == 0 or quad_frag == 0 or glyph_vert == 0 or glyph_frag == 0 or image_vert == 0 or image_frag == 0 or tri_vert == 0 or tri_frag == 0:
         d.last_error = ERR_SUBMIT_FAILED
         return empty
-    var quad_pipeline = _vg_pipeline(d, s_graphics_pipelines, quad_vert, quad_frag, quad_layout, rpass, width, height, QUAD_STRIDE_FLOATS, [109, 109, 103], [0, 16, 32])
-    var glyph_pipeline = _vg_pipeline(d, s_graphics_pipelines, glyph_vert, glyph_frag, glyph_layout, rpass, width, height, GLYPH_STRIDE_FLOATS, [109, 109, 109], [0, 16, 32])
-    if quad_pipeline == 0 or glyph_pipeline == 0:
+    var quad_pipeline = _vg_pipeline(d, s_graphics_pipelines, quad_vert, quad_frag, quad_layout, rpass, width, height, QUAD_STRIDE_FLOATS, [109, 109, 103, 109, 109, 109], [0, 16, 32, 40, 56, 72], 1)
+    var glyph_pipeline = _vg_pipeline(d, s_graphics_pipelines, glyph_vert, glyph_frag, glyph_layout, rpass, width, height, GLYPH_STRIDE_FLOATS, [109, 109, 109, 109], [0, 16, 32, 48], 1)
+    var image_pipeline = _vg_pipeline(d, s_graphics_pipelines, image_vert, image_frag, glyph_layout, rpass, width, height, GLYPH_STRIDE_FLOATS, [109, 109, 109, 109], [0, 16, 32, 48], 1)
+    var tri_pipeline = _vg_pipeline(d, s_graphics_pipelines, tri_vert, tri_frag, quad_layout, rpass, width, height, TRI_STRIDE_FLOATS, [103, 109, 109, 106], [0, 8, 24, 40], 0)
+    if quad_pipeline == 0 or glyph_pipeline == 0 or image_pipeline == 0 or tri_pipeline == 0:
         d.last_error = ERR_SUBMIT_FAILED
         return empty
     // ---- command buffer: atlas upload, clear, quad draw, glyph
@@ -561,6 +713,32 @@ dfn vk_draw_quads_glyphs(d: VkGpu, width: Int, height: Int, bg_r: Float, bg_g: F
     vk_h_w32(barrier, 28, 5)
     [unlock-memory-partial]:
         @call_ptr(@pfrombits(s_cmd_barrier), cmd, 4096, 128, 0, 0, 0, 0, 0, 1, barrier)
+    // image texture upload, same barrier/copy/barrier shape
+    var ibarrier = vk_h_zero(72)
+    vk_h_w32(ibarrier, 0, 45)
+    vk_h_w32(ibarrier, 24, 0)
+    vk_h_w32(ibarrier, 28, 7)
+    vk_h_w32(ibarrier, 32, 0 - 1)
+    vk_h_w32(ibarrier, 36, 0 - 1)
+    vk_h_w64(ibarrier, 40, image_tex)
+    vk_h_w32(ibarrier, 48, 1)
+    vk_h_w32(ibarrier, 56, 1)
+    vk_h_w32(ibarrier, 64, 1)
+    var iupload_region = vk_h_zero(56)
+    vk_h_w32(iupload_region, 16, 1)
+    vk_h_w32(iupload_region, 28, 1)
+    vk_h_w32(iupload_region, 44, iw)
+    vk_h_w32(iupload_region, 48, ih)
+    vk_h_w32(iupload_region, 52, 1)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(s_cmd_barrier), cmd, 1, 4096, 0, 0, 0, 0, 0, 1, ibarrier)
+        @call_ptr(@pfrombits(s_cmd_copy_buf_image), cmd, image_staging.0, image_tex, 7, 1, iupload_region)
+    vk_h_w32(ibarrier, 16, 4096)
+    vk_h_w32(ibarrier, 20, 32)
+    vk_h_w32(ibarrier, 24, 7)
+    vk_h_w32(ibarrier, 28, 5)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(s_cmd_barrier), cmd, 4096, 128, 0, 0, 0, 0, 0, 1, ibarrier)
     var push_data = vk_h_zero(8)
     vk_h_wf32(push_data, 0, float(width))
     vk_h_wf32(push_data, 4, float(height))
@@ -577,21 +755,86 @@ dfn vk_draw_quads_glyphs(d: VkGpu, width: Int, height: Int, bg_r: Float, bg_g: F
     var vb_off = vk_h_zero(8)
     [unlock-memory-partial]:
         @call_ptr(@pfrombits(d.s_cmd_begin_rp), cmd, rpbi, 0)
-    if quad_count > 0:
-        vk_h_w64(vb_arr, 0, quad_vb.0)
-        [unlock-memory-partial]:
-            @call_ptr(@pfrombits(s_cmd_bind_pipeline), cmd, 0, quad_pipeline)
-            @call_ptr(@pfrombits(s_cmd_bind_vb), cmd, 0, 1, vb_arr, vb_off)
-            @call_ptr(@pfrombits(s_cmd_push), cmd, quad_layout, 1, 0, 8, push_data)
-            @call_ptr(@pfrombits(s_cmd_draw), cmd, 6, quad_count, 0, 0)
-    if glyph_count > 0:
-        vk_h_w64(vb_arr, 0, glyph_vb.0)
-        [unlock-memory-partial]:
-            @call_ptr(@pfrombits(s_cmd_bind_pipeline), cmd, 0, glyph_pipeline)
-            @call_ptr(@pfrombits(s_cmd_bind_sets), cmd, 0, glyph_layout, 0, 1, set_arr, 0, 0)
-            @call_ptr(@pfrombits(s_cmd_bind_vb), cmd, 0, 1, vb_arr, vb_off)
-            @call_ptr(@pfrombits(s_cmd_push), cmd, glyph_layout, 1, 0, 8, push_data)
-            @call_ptr(@pfrombits(s_cmd_draw), cmd, 6, glyph_count, 0, 0)
+    // Lane draw order: order 0 = segmented quads/glyphs/tris,
+    // images; order 1 = images, segmented quads/glyphs/tris
+    // (glass composite). Unsegmented (seg_count 0) the tris
+    // instead draw in the final stage, after the images,
+    // exactly as vk_draw_lanes_ex always has.
+    var stage = 0
+    while stage < 4:
+        var kind = stage
+        if order == 1:
+            if stage == 0:
+                kind = 2
+            if stage == 1:
+                kind = 0
+            if stage == 2:
+                kind = 1
+        if kind == 0:
+            // Segmented quad/glyph/tri interleaving: per
+            // boundary, quads[q_prev..q_end] then
+            // glyphs[g_prev..g_end] via vkCmdDraw
+            // firstInstance, then tris[t_prev..t_end] via
+            // firstVertex; the remainder after the last
+            // boundary is the final iteration. With seg_count
+            // 0 this is one quad draw then one glyph draw,
+            // exactly as before, and the tris wait for the
+            // final stage. Kind 1 (the old glyph stage) is
+            // now empty: glyphs draw here.
+            var seg_i = 0
+            var q_prev = 0
+            var g_prev = 0
+            var t_prev = 0
+            while seg_i <= seg_count:
+                var q_end = quad_count
+                var g_end = glyph_count
+                var t_end = tri_count
+                if seg_i < seg_count:
+                    q_end = seg_quad_ends[seg_i]
+                    g_end = seg_glyph_ends[seg_i]
+                    t_end = seg_tri_ends[seg_i]
+                if q_end > q_prev:
+                    vk_h_w64(vb_arr, 0, quad_vb.0)
+                    [unlock-memory-partial]:
+                        @call_ptr(@pfrombits(s_cmd_bind_pipeline), cmd, 0, quad_pipeline)
+                        @call_ptr(@pfrombits(s_cmd_bind_vb), cmd, 0, 1, vb_arr, vb_off)
+                        @call_ptr(@pfrombits(s_cmd_push), cmd, quad_layout, 1, 0, 8, push_data)
+                        @call_ptr(@pfrombits(s_cmd_draw), cmd, 6, q_end - q_prev, 0, q_prev)
+                if g_end > g_prev:
+                    vk_h_w64(vb_arr, 0, glyph_vb.0)
+                    [unlock-memory-partial]:
+                        @call_ptr(@pfrombits(s_cmd_bind_pipeline), cmd, 0, glyph_pipeline)
+                        @call_ptr(@pfrombits(s_cmd_bind_sets), cmd, 0, glyph_layout, 0, 1, set_arr, 0, 0)
+                        @call_ptr(@pfrombits(s_cmd_bind_vb), cmd, 0, 1, vb_arr, vb_off)
+                        @call_ptr(@pfrombits(s_cmd_push), cmd, glyph_layout, 1, 0, 8, push_data)
+                        @call_ptr(@pfrombits(s_cmd_draw), cmd, 6, g_end - g_prev, 0, g_prev)
+                if seg_count > 0 and t_end > t_prev:
+                    vk_h_w64(vb_arr, 0, tri_vb.0)
+                    [unlock-memory-partial]:
+                        @call_ptr(@pfrombits(s_cmd_bind_pipeline), cmd, 0, tri_pipeline)
+                        @call_ptr(@pfrombits(s_cmd_bind_vb), cmd, 0, 1, vb_arr, vb_off)
+                        @call_ptr(@pfrombits(s_cmd_push), cmd, quad_layout, 1, 0, 8, push_data)
+                        @call_ptr(@pfrombits(s_cmd_draw), cmd, t_end - t_prev, 1, t_prev, 0)
+                q_prev = q_end
+                g_prev = g_end
+                t_prev = t_end
+                seg_i = seg_i + 1
+        if kind == 2 and image_count > 0:
+            vk_h_w64(vb_arr, 0, image_vb.0)
+            [unlock-memory-partial]:
+                @call_ptr(@pfrombits(s_cmd_bind_pipeline), cmd, 0, image_pipeline)
+                @call_ptr(@pfrombits(s_cmd_bind_sets), cmd, 0, glyph_layout, 0, 1, image_set_arr, 0, 0)
+                @call_ptr(@pfrombits(s_cmd_bind_vb), cmd, 0, 1, vb_arr, vb_off)
+                @call_ptr(@pfrombits(s_cmd_push), cmd, glyph_layout, 1, 0, 8, push_data)
+                @call_ptr(@pfrombits(s_cmd_draw), cmd, 6, image_count, 0, 0)
+        if kind == 3 and seg_count == 0 and tri_count > 0:
+            vk_h_w64(vb_arr, 0, tri_vb.0)
+            [unlock-memory-partial]:
+                @call_ptr(@pfrombits(s_cmd_bind_pipeline), cmd, 0, tri_pipeline)
+                @call_ptr(@pfrombits(s_cmd_bind_vb), cmd, 0, 1, vb_arr, vb_off)
+                @call_ptr(@pfrombits(s_cmd_push), cmd, quad_layout, 1, 0, 8, push_data)
+                @call_ptr(@pfrombits(s_cmd_draw), cmd, tri_count, 1, 0, 0)
+        stage = stage + 1
     var copy_region = vk_h_zero(56)
     vk_h_w32(copy_region, 16, 1)
     vk_h_w32(copy_region, 28, 1)
@@ -642,6 +885,8 @@ dfn vk_draw_quads_glyphs(d: VkGpu, width: Int, height: Int, bg_r: Float, bg_g: F
         @call_ptr(@pfrombits(d.s_destroy_cmd_pool), d.device, pool, 0)
         @call_ptr(@pfrombits(s_destroy_pipeline), d.device, quad_pipeline, 0)
         @call_ptr(@pfrombits(s_destroy_pipeline), d.device, glyph_pipeline, 0)
+        @call_ptr(@pfrombits(s_destroy_pipeline), d.device, image_pipeline, 0)
+        @call_ptr(@pfrombits(s_destroy_pipeline), d.device, tri_pipeline, 0)
         @call_ptr(@pfrombits(s_destroy_layout), d.device, quad_layout, 0)
         @call_ptr(@pfrombits(s_destroy_layout), d.device, glyph_layout, 0)
         @call_ptr(@pfrombits(s_destroy_pool), d.device, desc_pool, 0)
@@ -651,6 +896,16 @@ dfn vk_draw_quads_glyphs(d: VkGpu, width: Int, height: Int, bg_r: Float, bg_g: F
         @call_ptr(@pfrombits(s_destroy_shader), d.device, quad_frag, 0)
         @call_ptr(@pfrombits(s_destroy_shader), d.device, glyph_vert, 0)
         @call_ptr(@pfrombits(s_destroy_shader), d.device, glyph_frag, 0)
+        @call_ptr(@pfrombits(s_destroy_shader), d.device, image_vert, 0)
+        @call_ptr(@pfrombits(s_destroy_shader), d.device, image_frag, 0)
+        @call_ptr(@pfrombits(s_destroy_shader), d.device, tri_vert, 0)
+        @call_ptr(@pfrombits(s_destroy_shader), d.device, tri_frag, 0)
+        @call_ptr(@pfrombits(d.s_destroy_buffer), d.device, tri_vb.0, 0)
+        @call_ptr(@pfrombits(d.s_free_mem), d.device, tri_vb.1, 0)
+        @call_ptr(@pfrombits(d.s_destroy_buffer), d.device, image_staging.0, 0)
+        @call_ptr(@pfrombits(d.s_free_mem), d.device, image_staging.1, 0)
+        @call_ptr(@pfrombits(d.s_destroy_buffer), d.device, image_vb.0, 0)
+        @call_ptr(@pfrombits(d.s_free_mem), d.device, image_vb.1, 0)
         @call_ptr(@pfrombits(d.s_destroy_buffer), d.device, staging.0, 0)
         @call_ptr(@pfrombits(d.s_free_mem), d.device, staging.1, 0)
         @call_ptr(@pfrombits(d.s_destroy_buffer), d.device, glyph_vb.0, 0)
@@ -662,6 +917,9 @@ dfn vk_draw_quads_glyphs(d: VkGpu, width: Int, height: Int, bg_r: Float, bg_g: F
         @call_ptr(@pfrombits(d.s_destroy_image_view), d.device, atlas_view, 0)
         @call_ptr(@pfrombits(d.s_destroy_image), d.device, atlas_image, 0)
         @call_ptr(@pfrombits(d.s_free_mem), d.device, atlas_mem, 0)
+        @call_ptr(@pfrombits(d.s_destroy_image_view), d.device, image_view, 0)
+        @call_ptr(@pfrombits(d.s_destroy_image), d.device, image_tex, 0)
+        @call_ptr(@pfrombits(d.s_free_mem), d.device, image_mem, 0)
         @call_ptr(@pfrombits(d.s_destroy_framebuffer), d.device, fbuf, 0)
         @call_ptr(@pfrombits(d.s_destroy_render_pass), d.device, rpass, 0)
         @call_ptr(@pfrombits(d.s_destroy_image_view), d.device, view, 0)

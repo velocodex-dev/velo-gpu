@@ -1,0 +1,84 @@
+// velo-gpu phase 11 effects: backdrop-blur glass composite and
+// the triangle lane, headless offscreen on the real Vulkan
+// device (lavapipe counts).
+//
+// Glass is a two-pass composite over vk_draw_lanes_ex:
+//   pass 1 renders the backdrop scene (quads + glyphs) to an
+//     offscreen target and reads it back;
+//   pass 2 uploads that scene as the image texture and draws,
+//     in image-first order, the sharp scene full-frame, then
+//     one glass image instance per pane (uv_rect.w < 0 marks
+//     the blur composite in image.frag: corner radius, border
+//     width, blur radius ride uv_rect.xyz, tint in color), then
+//     the foreground quads/glyphs/triangles over the glass.
+// The blur itself is GPU work (5x5 Gaussian taps in the image
+// fragment shader sampling the backdrop texture); the readback
+// between passes is the price of reusing the offscreen lane
+// contract instead of a render-to-texture scene graph. One
+// backdrop snapshot serves every pane in the frame: foreground
+// content between two panes is not part of the second pane's
+// backdrop (documented limitation, same as most single-snapshot
+// glass implementations).
+
+import "vulkan.velo"
+import "vulkan_glyph.velo"
+
+// One glass pane as a 16-float image-lane instance:
+// rect(x,y,w,h) uv(corner_radius,border_w,blur_radius,-1)
+// tint(r,g,b,strength) clip(x,y,w,h).
+dfn glass_instance(x: Float, y: Float, w: Float, h: Float, radius: Float, border_w: Float, blur_radius: Float, tint_r: Float, tint_g: Float, tint_b: Float, tint_strength: Float) -> [Float]:
+    return [x, y, w, h, radius, border_w, blur_radius, -1.0, tint_r, tint_g, tint_b, tint_strength, x, y, w, h]
+
+// Two-pass glass scene. Backdrop lanes render in pass 1;
+// glass_instances are glass_instance panes; foreground lanes
+// (quads, glyphs, triangles) draw over the composite in pass 2.
+// Any lane may be empty. Returns packed RGBA pixels, empty on
+// failure with last_error set.
+dfn vk_draw_glass(d: VkGpu, width: Int, height: Int, bg_r: Float, bg_g: Float, bg_b: Float, backdrop_quads: [Float], backdrop_quad_count: Int, backdrop_glyphs: [Float], backdrop_glyph_count: Int, atlas_alpha: [Int], atlas_w: Int, atlas_h: Int, glass_instances: [Float], glass_count: Int, fg_quads: [Float], fg_quad_count: Int, fg_glyphs: [Float], fg_glyph_count: Int, tri_instances: [Float], tri_count: Int) -> [Int]:
+    var empty = make_array(0, 0)
+    var no_images = make_array(0, 0.0)
+    var no_pixels = make_array(0, 0)
+    var no_tris = make_array(0, 0.0)
+    var scene = vk_draw_lanes_ex(d, width, height, bg_r, bg_g, bg_b, backdrop_quads, backdrop_quad_count, backdrop_glyphs, backdrop_glyph_count, atlas_alpha, atlas_w, atlas_h, no_images, 0, no_pixels, 0, 0, 0, no_tris, 0)
+    if len(scene) != width * height:
+        return empty
+    return vk_draw_glass_backdrop(d, width, height, bg_r, bg_g, bg_b, scene, atlas_alpha, atlas_w, atlas_h, glass_instances, glass_count, fg_quads, fg_quad_count, fg_glyphs, fg_glyph_count, tri_instances, tri_count)
+
+// Glass composite over a pre-rendered backdrop (packed RGBA
+// pixels, e.g. a pass that also drew the image/triangle
+// lanes). This is pass 2 of vk_draw_glass, exposed so callers
+// with richer backdrops than quads+glyphs can composite too.
+dfn vk_draw_glass_backdrop(d: VkGpu, width: Int, height: Int, bg_r: Float, bg_g: Float, bg_b: Float, scene: [Int], atlas_alpha: [Int], atlas_w: Int, atlas_h: Int, glass_instances: [Float], glass_count: Int, fg_quads: [Float], fg_quad_count: Int, fg_glyphs: [Float], fg_glyph_count: Int, tri_instances: [Float], tri_count: Int) -> [Int]:
+    var empty = make_array(0, 0)
+    if len(scene) != width * height:
+        return empty
+    // Packed RGBA -> RGBA byte array for the image texture.
+    var scene_bytes = make_array(width * height * 4, 0)
+    var i = 0
+    while i < width * height:
+        var px = scene[i]
+        scene_bytes[i * 4] = px & 255
+        scene_bytes[i * 4 + 1] = (px >> 8) & 255
+        scene_bytes[i * 4 + 2] = (px >> 16) & 255
+        scene_bytes[i * 4 + 3] = 255
+        i = i + 1
+    // Composite image lane: sharp scene full-frame, then panes.
+    var images = make_array(0, 0.0)
+    var sharp = [0.0, 0.0, float(width), float(height), 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    var si = 0
+    while si < 16:
+        var sv = sharp[si]
+        push(images, sv)
+        si = si + 1
+    var gi = 0
+    while gi < glass_count * 16:
+        var gv = glass_instances[gi]
+        push(images, gv)
+        gi = gi + 1
+    return vk_draw_lanes_ex(d, width, height, bg_r, bg_g, bg_b, fg_quads, fg_quad_count, fg_glyphs, fg_glyph_count, atlas_alpha, atlas_w, atlas_h, images, glass_count + 1, scene_bytes, width, height, 1, tri_instances, tri_count)
+
+// Triangle lane alone over a cleared target (icon proofs).
+dfn vk_draw_tris(d: VkGpu, width: Int, height: Int, bg_r: Float, bg_g: Float, bg_b: Float, tri_instances: [Float], tri_count: Int) -> [Int]:
+    var no_quads = make_array(0, 0.0)
+    var no_pixels = make_array(0, 0)
+    return vk_draw_lanes_ex(d, width, height, bg_r, bg_g, bg_b, no_quads, 0, no_quads, 0, no_pixels, 0, 0, no_quads, 0, no_pixels, 0, 0, 0, tri_instances, tri_count)

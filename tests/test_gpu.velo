@@ -1,4 +1,5 @@
 import "../src/gpu"
+import "../src/d3d12"
 
 var passed = 0
 
@@ -25,6 +26,15 @@ check(gpu_validate_texture(TextureDesc(256, 256, FMT_RGBA8_SRGB, 9, 1, TEX_SAMPL
 check(gpu_validate_texture(TextureDesc(256, 256, FMT_RGBA8_SRGB, 1, 2, TEX_RENDER)) == ERR_INVALID_DESC, "samples 2 illegal")
 check(gpu_validate_texture(TextureDesc(8, 8, FMT_RGBA8_UNORM, 6, 1, TEX_SAMPLED)) == ERR_INVALID_DESC, "mips too deep")
 check(gpu_err_name(ERR_DEVICE_LOST) == "DeviceLost", "error name")
+
+// segmented tri boundaries: monotonic tri vertex ends within
+// the lane, capacity arrays longer than seg_count allowed
+check(gpu_segments_tri_valid([1, 2], [1, 1], [3, 3], 2, 2, 1, 6), "segment tri valid")
+check(gpu_segments_tri_valid(make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 3), "segment tri seg0 valid")
+check(not gpu_segments_tri_valid([1], [0], [6], 1, 1, 0, 3), "segment tri end past lane refused")
+check(not gpu_segments_tri_valid([1, 2], [0, 0], [6, 3], 2, 2, 0, 6), "segment tri non-monotonic refused")
+check(not gpu_segments_tri_valid([1], [0], make_array(0, 0), 1, 1, 0, 3), "segment tri short array refused")
+check(not gpu_segments_tri_valid([2], [0], [3], 1, 1, 0, 3), "segment quad end past lane refused")
 
 // generational handles: stale and double release are errors
 var leases = lease_new(7)
@@ -85,5 +95,372 @@ var oom = sim_create_buffer(dev, 64, BUF_STORAGE, MEM_DEVICE)
 check(handle_is_null(oom) and dev.last_error == ERR_OUT_OF_MEMORY, "fault injection")
 sim_lose_device(dev)
 check(sim_begin_encoder(dev) == ERR_DEVICE_LOST, "lost device fails closed")
+
+// Windows resize/DPI pure helpers (run on Linux: no device
+// touched). Logical = physical / scale, physical = logical
+// * scale, one transform for paint and pointer; minimum
+// logical clamp prevents narrow-window squeeze; integer
+// scale_milli is the log-safe form of the Float scale.
+check(d3d12_clamp_dpi(0) == 48 and d3d12_clamp_dpi(96) == 96 and d3d12_clamp_dpi(9999) == 480, "dpi clamp 48..480")
+check(d3d12_scale_milli(96) == 1000 and d3d12_scale_milli(120) == 1250 and d3d12_scale_milli(144) == 1500 and d3d12_scale_milli(192) == 2000, "scale milli exact")
+check(d3d12_physical_size(640, 120) == 800 and d3d12_logical_size(800, 120) == 640, "logical/physical roundtrip 1.25x")
+check(d3d12_physical_size(1920, 96) == 1920 and d3d12_logical_size(1920, 96) == 1920, "maximized client identity at 1x")
+check(d3d12_logical_size(0 - 125, 120) == 0 - 100, "pointer outside client sign-aware")
+check(d3d12_clamped_logical(200, 96, D3D12_MIN_LOGICAL_W) == 320, "min logical width clamp")
+check(d3d12_clamped_logical(100, 192, D3D12_MIN_LOGICAL_H) == 240, "min logical height clamp at 2x")
+check(d3d12_clamped_logical(2560, 144, D3D12_MIN_LOGICAL_W) == 1707, "above-min logical unclamped")
+
+// Live drag-resize/move pure logic (phase 19, headless: no
+// window/device). The modal-loop intercept itself is Windows
+// runtime behaviour; what is locked here is the geometry the
+// poll applies each frame -- hit classification, per-edge
+// rect math with minimum clamp, snap decisions/rects, cursor
+// kinds -- plus a size-sequence simulation of a drag: every
+// intermediate client size is the size presented that frame
+// (no stretch), a parked cursor applies no resize (throttle),
+// and the minimum stops the squeeze mid-drag. Wrapped in a
+// dfn so scenario locals reclaim on return (backend-gaps.md
+// arena lesson for long top-level tests).
+dfn drag_checks() -> Unit:
+    check(d3d12_drag_kind_for_hit(2) == 2, "caption is move drag")
+    check(d3d12_drag_kind_for_hit(10) == 1 and d3d12_drag_kind_for_hit(17) == 1, "borders are resize drag")
+    check(d3d12_drag_kind_for_hit(1) == 0 and d3d12_drag_kind_for_hit(9) == 0 and d3d12_drag_kind_for_hit(20) == 0, "client/max/close not intercepted")
+    check(d3d12_drag_cursor_kind(10) == 1 and d3d12_drag_cursor_kind(15) == 2, "edge cursors we/ns")
+    check(d3d12_drag_cursor_kind(13) == 3 and d3d12_drag_cursor_kind(16) == 4 and d3d12_drag_cursor_kind(2) == 0, "corner cursors diagonal, caption arrow")
+    var out = make_array(4, 0)
+    // Anchor outer rect 100,100..900,700; minimum outer
+    // 336x279 (320x240 logical at 96dpi + 16x39 frame).
+    d3d12_drag_rect_into(11, 100, 100, 900, 700, 40, 999, 336, 279, out)
+    check(out[0] == 100 and out[1] == 100 and out[2] == 940 and out[3] == 700, "right edge moves only right")
+    d3d12_drag_rect_into(10, 100, 100, 900, 700, 0 - 30, 0, 336, 279, out)
+    check(out[0] == 70 and out[2] == 900, "left edge moves only left")
+    d3d12_drag_rect_into(13, 100, 100, 900, 700, 20, 0 - 10, 336, 279, out)
+    check(out[0] == 120 and out[1] == 90 and out[2] == 900 and out[3] == 700, "top-left corner moves left+top")
+    d3d12_drag_rect_into(17, 100, 100, 900, 700, 0 - 600, 0 - 500, 336, 279, out)
+    check(out[2] == 436 and out[3] == 379, "bottom-right clamps to minimum outer")
+    d3d12_drag_rect_into(10, 100, 100, 900, 700, 600, 0, 336, 279, out)
+    check(out[0] == 564 and out[2] == 900, "left edge clamps at minimum width")
+    d3d12_drag_rect_into(12, 100, 100, 900, 700, 0, 500, 336, 279, out)
+    check(out[1] == 421 and out[3] == 700, "top edge clamps at minimum height")
+    d3d12_drag_rect_into(2, 100, 100, 900, 700, 0 - 150, 60, 336, 279, out)
+    check(out[0] == 0 - 50 and out[1] == 160 and out[2] == 750 and out[3] == 760, "caption translates, size constant, negative ok")
+    // Snap decisions over work area 0,0..1920,1040.
+    check(d3d12_snap_for_cursor(960, 0, 0, 0, 1920, 1040) == 3, "top edge maximizes")
+    check(d3d12_snap_for_cursor(0, 500, 0, 0, 1920, 1040) == 1, "left edge half")
+    check(d3d12_snap_for_cursor(1919, 500, 0, 0, 1920, 1040) == 2, "right edge half")
+    check(d3d12_snap_for_cursor(0, 0, 0, 0, 1920, 1040) == 3, "top wins at corner")
+    check(d3d12_snap_for_cursor(960, 500, 0, 0, 1920, 1040) == 0, "middle no snap")
+    check(d3d12_snap_for_cursor(0 - 1919, 500, 0 - 1920, 0, 0, 1040) == 1, "left edge on negative monitor")
+    d3d12_snap_rect_into(1, 0, 0, 1921, 1040, out)
+    check(out[0] == 0 and out[2] == 960 and out[1] == 0 and out[3] == 1040, "left half rect")
+    d3d12_snap_rect_into(2, 0, 0, 1921, 1040, out)
+    check(out[0] == 960 and out[2] == 1921, "right half takes odd pixel, tiles exactly")
+    // Size-sequence simulation, right-edge drag at 120dpi:
+    // insets 20x49, minimum outer = 400+20 x 300+49. Each
+    // step is one poll frame: target rect -> client size ->
+    // logical size presented that frame. A resize is applied
+    // (ResizeBuffers) only when the client size changed.
+    var steps = [0, 50, 50, 130, 0 - 200, 0 - 900, 0 - 900, 25]
+    var prev_client_w = 800
+    var applied = 0
+    var i = 0
+    while i < len(steps):
+        d3d12_drag_rect_into(11, 100, 100, 920, 749, steps[i], 0, 420, 349, out)
+        var client_w = (out[2] - out[0]) - 20
+        var client_h = (out[3] - out[1]) - 49
+        if client_w != prev_client_w:
+            applied = applied + 1
+            prev_client_w = client_w
+        var logical_w = d3d12_clamped_logical(client_w, 120, D3D12_MIN_LOGICAL_W)
+        check(client_h == 600, "right drag keeps client height")
+        check(logical_w >= D3D12_MIN_LOGICAL_W, "logical never below minimum mid-drag")
+        if i == 1:
+            check(client_w == 850 and logical_w == 680, "intermediate size presented live")
+        if i == 5:
+            check(client_w == 400 and logical_w == 320, "drag stops at minimum, no squeeze")
+        i = i + 1
+    check(applied == 5, "parked cursor and clamped steps apply no resize")
+    // Caption move sequence: size constant, zero resizes.
+    var move_applied = 0
+    var j = 0
+    while j < 4:
+        d3d12_drag_rect_into(2, 100, 100, 920, 749, j * 30, j * 10, 420, 349, out)
+        if (out[2] - out[0]) != 820 or (out[3] - out[1]) != 649:
+            move_applied = move_applied + 1
+        j = j + 1
+    check(move_applied == 0, "caption move never resizes")
+    // Hit-zone classification (drag initiation hardening):
+    // outer rect 100,100..900,700 at each DPI scale; border
+    // and caption insets scale with DPI. All 8 edges/corners,
+    // caption, caption buttons/icon excluded, client, outside.
+    var dpis = [96, 120, 144, 192]
+    var di = 0
+    while di < len(dpis):
+        var dpi = dpis[di]
+        var border = d3d12_border_px(dpi)
+        var inset_t = d3d12_physical_size(39, dpi)
+        var btn_w = d3d12_physical_size(138, dpi)
+        var icon_w = d3d12_physical_size(32, dpi)
+        check(border >= 6, "border zone grabbable at scale")
+        check(d3d12_hit_zone(101, 400, 100, 100, 900, 700, inset_t, border, btn_w, icon_w) == 10, "zone left")
+        check(d3d12_hit_zone(899, 400, 100, 100, 900, 700, inset_t, border, btn_w, icon_w) == 11, "zone right")
+        check(d3d12_hit_zone(500, 101, 100, 100, 900, 700, inset_t, border, btn_w, icon_w) == 12, "zone top")
+        check(d3d12_hit_zone(500, 699, 100, 100, 900, 700, inset_t, border, btn_w, icon_w) == 15, "zone bottom")
+        check(d3d12_hit_zone(101, 101, 100, 100, 900, 700, inset_t, border, btn_w, icon_w) == 13, "zone top-left")
+        check(d3d12_hit_zone(899, 101, 100, 100, 900, 700, inset_t, border, btn_w, icon_w) == 14, "zone top-right")
+        check(d3d12_hit_zone(101, 699, 100, 100, 900, 700, inset_t, border, btn_w, icon_w) == 16, "zone bottom-left")
+        check(d3d12_hit_zone(899, 699, 100, 100, 900, 700, inset_t, border, btn_w, icon_w) == 17, "zone bottom-right")
+        check(d3d12_hit_zone(500, 100 + inset_t - 2, 100, 100, 900, 700, inset_t, border, btn_w, icon_w) == 2, "zone caption")
+        check(d3d12_hit_zone(899 - btn_w / 2, 100 + inset_t - 2, 100, 100, 900, 700, inset_t, border, btn_w, icon_w) == 1, "caption buttons not caption drag")
+        check(d3d12_hit_zone(500, 400, 100, 100, 900, 700, inset_t, border, btn_w, icon_w) == 1, "zone client")
+        check(d3d12_hit_zone(99, 400, 100, 100, 900, 700, inset_t, border, btn_w, icon_w) == 0, "zone outside left")
+        check(d3d12_hit_zone(500, 700, 100, 100, 900, 700, inset_t, border, btn_w, icon_w) == 0, "zone outside bottom")
+        di = di + 1
+    // Drag initiation state machine sequence: hover (up) no
+    // begin, press edge begins once, held does not re-begin,
+    // release then press begins again; client press slid to
+    // edge never begins; background/maximized never begin.
+    check(d3d12_drag_should_begin(11, false, false, true, false) == false, "hover no begin")
+    check(d3d12_drag_should_begin(11, true, false, true, false), "press edge begins")
+    check(d3d12_drag_should_begin(11, true, true, true, false) == false, "held no re-begin")
+    check(d3d12_drag_should_begin(11, false, true, true, false) == false, "release no begin")
+    check(d3d12_drag_should_begin(17, true, false, true, false), "corner press begins")
+    check(d3d12_drag_should_begin(2, true, false, true, false), "caption press begins")
+    check(d3d12_drag_should_begin(1, true, false, true, false) == false, "client press no drag")
+    check(d3d12_drag_should_begin(11, true, false, false, false) == false, "background window no steal")
+    check(d3d12_drag_should_begin(11, true, false, true, true) == false, "maximized no direct begin (caption arms instead)")
+    // GetAsyncKeyState decoding table: SHORT high bit =
+    // down. Zero-extended, sign-extended and 32-bit-masked
+    // forms of the same return must decode identically; the
+    // low "pressed since last call" bit alone is not down.
+    check(d3d12_key_down(32768), "key state 0x8000 down")
+    check(d3d12_key_down(32769), "key state 0x8001 down")
+    check(d3d12_key_down(1) == false, "key state 0x0001 not down")
+    check(d3d12_key_down(0) == false, "key state 0 not down")
+    check(d3d12_key_down(0 - 32768), "key state sign-extended 0x8000 down")
+    check(d3d12_key_down(0 - 32767), "key state sign-extended 0x8001 down")
+    check(d3d12_key_down(4294934529), "key state 32-bit masked 0xffff8001 down")
+    check(d3d12_key_down(65535), "key state 0xffff down")
+    // Drag finish decision (2026-12-31, two moved=0
+    // reports): a drag never finishes merely because the
+    // async state reads up -- on velocodex-dev's Windows it read
+    // up from the first update of every nonclient drag. The
+    // button-up message finishes; an async release finishes
+    // only when this drag observed the button down.
+    check(d3d12_drag_finish_reason(false, false, false, true) == 0, "async up never seen down keeps dragging")
+    check(d3d12_drag_finish_reason(false, true, true, true) == 0, "held drag continues")
+    check(d3d12_drag_finish_reason(false, true, false, true) == 0, "async down keeps dragging")
+    check(d3d12_drag_finish_reason(true, false, false, true) == 1, "button-up message finishes")
+    check(d3d12_drag_finish_reason(true, true, true, true) == 1, "button-up message finishes even if async still down")
+    check(d3d12_drag_finish_reason(false, false, true, true) == 2, "observed async release finishes")
+    check(d3d12_drag_finish_reason(false, false, true, false) == 0, "no async entry point no async finish")
+    check(d3d12_drag_finish_reason(true, false, false, false) == 1, "no async entry point message still finishes")
+    check(d3d12_drag_should_finish(false, false, false, true) == false, "should_finish wrapper keeps dragging")
+    check(d3d12_drag_reason_name(1) == "button-up", "reason name button-up")
+    check(d3d12_drag_reason_name(2) == "async-release", "reason name async-release")
+    check(d3d12_drag_reason_name(3) == "escape", "reason name escape")
+    // Held-drag simulation, 60 frames with the cursor
+    // moving: async observed down, no finish reason on any
+    // frame, rect follows; release then finishes exactly
+    // once via async-release.
+    var sim_seen = false
+    var sim_finished = 0
+    var sim_frame = 0
+    while sim_frame < 60:
+        var sim_down = d3d12_key_down(32769)
+        if sim_down:
+            sim_seen = true
+        if d3d12_drag_finish_reason(false, sim_down, sim_seen, true) != 0:
+            sim_finished = sim_finished + 1
+        d3d12_drag_rect_into(2, 100, 100, 756, 759, sim_frame * 2, sim_frame, 336, 279, out)
+        sim_frame = sim_frame + 1
+    check(sim_finished == 0, "60 held frames never finish")
+    check(out[0] == 218 and out[1] == 159, "60 held frames rect followed cursor")
+    check(d3d12_drag_finish_reason(false, d3d12_key_down(0), sim_seen, true) == 2, "release after 60 frames finishes once")
+    // Async-broken simulation (velocodex-dev's log): async reads
+    // up on every frame, seen_down never sets, drag survives
+    // until the button-up message arrives.
+    var broken_seen = false
+    var broken_finished = 0
+    var broken_frame = 0
+    while broken_frame < 60:
+        var broken_down = d3d12_key_down(0)
+        if broken_down:
+            broken_seen = true
+        if d3d12_drag_finish_reason(false, broken_down, broken_seen, true) != 0:
+            broken_finished = broken_finished + 1
+        broken_frame = broken_frame + 1
+    check(broken_finished == 0, "async always up still keeps dragging")
+    check(d3d12_drag_finish_reason(true, false, broken_seen, true) == 1, "button-up message ends async-broken drag")
+    // Synthetic cursor sequence, caption move +100,+50 then
+    // right-edge resize: rect follows delta exactly.
+    d3d12_drag_rect_into(2, 200, 150, 856, 809, 100, 50, 336, 279, out)
+    check(out[0] == 300 and out[1] == 200 and out[2] == 956 and out[3] == 859, "caption drag moves window by cursor delta")
+    d3d12_drag_rect_into(11, 200, 150, 856, 809, 100, 50, 336, 279, out)
+    check(out[0] == 200 and out[2] == 956 and out[1] == 150 and out[3] == 809, "right edge drag resizes width only")
+    d3d12_drag_rect_into(17, 200, 150, 856, 809, 100, 50, 336, 279, out)
+    check(out[2] == 956 and out[3] == 859, "corner drag resizes both axes")
+    // Message cursor tracking (round 3, velocodex-dev round-2
+    // log: held drags frames=71/121/35 ending delta=(0,0)
+    // with the FFI verified correct, so GetCursorPos is
+    // frozen/failing/stale under capture). Pick table:
+    // msg wins over a frozen GetCursorPos sitting on the
+    // anchor and over a failing one; GetCursorPos drives
+    // only before any move message; anchor is last resort.
+    var pick = make_array(3, 0)
+    d3d12_drag_pick_cursor(true, 400, 250, true, 300, 200, 300, 200, pick)
+    check(pick[0] == 400 and pick[1] == 250 and pick[2] == 1, "pick msg wins over frozen getcursor at anchor")
+    d3d12_drag_pick_cursor(true, 400, 250, false, 0, 0, 300, 200, pick)
+    check(pick[0] == 400 and pick[1] == 250 and pick[2] == 1, "pick msg wins over failing getcursor")
+    d3d12_drag_pick_cursor(true, 400, 250, true, 999, 888, 300, 200, pick)
+    check(pick[0] == 400 and pick[2] == 1, "pick msg wins over stale getcursor elsewhere")
+    d3d12_drag_pick_cursor(false, 0, 0, true, 350, 220, 300, 200, pick)
+    check(pick[0] == 350 and pick[1] == 220 and pick[2] == 2, "pick getcursor when no msg yet")
+    d3d12_drag_pick_cursor(false, 0, 0, false, 0, 0, 300, 200, pick)
+    check(pick[0] == 300 and pick[1] == 200 and pick[2] == 0, "pick anchor fallback when both unavailable")
+    check(d3d12_drag_src_name(1) == "msg" and d3d12_drag_src_name(2) == "getcursor" and d3d12_drag_src_name(0) == "anchor", "pick src names for log")
+    // WM_MOUSEMOVE client -> screen math: outer origin
+    // 200,150, insets 8,31 (caption above client: negative
+    // client y), and stability after the window follows.
+    var scr = make_array(2, 0)
+    d3d12_drag_msg_screen(92, 0 - 20, 200, 150, 8, 31, scr)
+    check(scr[0] == 300 and scr[1] == 161, "msg screen caption press point")
+    d3d12_drag_msg_screen(192, 30, 200, 150, 8, 31, scr)
+    check(scr[0] == 400 and scr[1] == 211, "msg screen after cursor +100,+50")
+    d3d12_drag_msg_screen(92, 0 - 20, 300, 200, 8, 31, scr)
+    check(scr[0] == 400 and scr[1] == 211, "msg screen stable after window follows, no drift")
+    d3d12_drag_msg_screen(0 - 50, 700, 0 - 100, 0 - 40, 8, 31, scr)
+    check(scr[0] == 0 - 142 and scr[1] == 691, "msg screen negative origin and client")
+    // Synthetic drag sequence end to end through the pure
+    // helpers, GetCursorPos frozen at the anchor the whole
+    // time (the round-2 failure): caption +100,+50 in four
+    // message steps moves the target rect by the full
+    // delta, then a right-edge drag widens by the message
+    // delta alone. Anchor outer 200,150..856,809, insets
+    // 8,31, press client (92,-20) = screen (300,161).
+    var cur_l = 200
+    var cur_t = 150
+    // Cursor screen steps +25,+12/+13 per frame; because
+    // the window follows each frame, the delivered client
+    // x stays 117 and client y only -8/-7 -- conversion
+    // with the updated origin must still accumulate the
+    // full screen delta, never drift or stall.
+    var step_my = [0 - 8, 0 - 8, 0 - 7, 0 - 7]
+    var step = 0
+    while step < 4:
+        d3d12_drag_msg_screen(117, step_my[step], cur_l, cur_t, 8, 31, scr)
+        d3d12_drag_pick_cursor(true, scr[0], scr[1], true, 300, 161, 300, 161, pick)
+        check(pick[2] == 1, "synthetic caption step src msg")
+        check(pick[0] == 325 + step * 25, "synthetic caption step screen x accumulates")
+        d3d12_drag_rect_into(2, 200, 150, 856, 809, pick[0] - 300, pick[1] - 161, 336, 279, out)
+        cur_l = out[0]
+        cur_t = out[1]
+        step = step + 1
+    check(out[0] == 300 and out[1] == 200 and out[2] == 956 and out[3] == 859, "synthetic caption msg drag target +100,+50 frozen getcursor")
+    // Right edge: press screen (850,400), messages move
+    // client x +120 while the origin stays; width grows.
+    d3d12_drag_msg_screen(642, 219, 200, 150, 8, 31, scr)
+    check(scr[0] == 850 and scr[1] == 400, "synthetic right edge press point")
+    d3d12_drag_msg_screen(762, 219, 200, 150, 8, 31, scr)
+    d3d12_drag_pick_cursor(true, scr[0], scr[1], true, 850, 400, 850, 400, pick)
+    d3d12_drag_rect_into(11, 200, 150, 856, 809, pick[0] - 850, pick[1] - 400, 336, 279, out)
+    check(out[0] == 200 and out[2] == 976 and out[1] == 150 and out[3] == 809, "synthetic right edge msg resize +120 frozen getcursor")
+
+drag_checks()
+
+// Phase 20A Windows host completeness: pure conversion /
+// mapping / model helpers + fail-closed FFI on an empty
+// swapchain (no window, no entry points).
+dfn host_checks() -> Unit:
+    // UTF-8 -> UTF-16: ASCII, 2-byte, 3-byte, surrogate pair.
+    var u1 = d3d12_utf8_to_utf16("Ab")
+    check(len(u1) == 2 and u1[0] == 65 and u1[1] == 98, "utf16 ascii")
+    var u2 = d3d12_utf8_to_utf16("é")
+    check(len(u2) == 1 and u2[0] == 233, "utf16 e-acute")
+    var u3 = d3d12_utf8_to_utf16("あ")
+    check(len(u3) == 1 and u3[0] == 12354, "utf16 hiragana")
+    var u4 = d3d12_utf8_to_utf16("😀")
+    check(len(u4) == 2 and u4[0] == 55357 and u4[1] == 56832, "utf16 emoji surrogate pair")
+    var bad = d3d12_utf8_to_utf16(str_from_bytes([255, 65]))
+    check(len(bad) == 2 and bad[0] == 65533 and bad[1] == 65, "utf16 invalid byte replacement")
+    check(len(d3d12_utf8_to_utf16("")) == 0, "utf16 empty")
+    // UTF-16 -> UTF-8 roundtrips and edge cases.
+    check(d3d12_utf16_to_utf8(u4) == "😀", "utf8 emoji roundtrip")
+    check(d3d12_utf16_to_utf8(d3d12_utf8_to_utf16("héllo あ")) == "héllo あ", "utf8 mixed roundtrip")
+    check(d3d12_utf16_to_utf8([55357, 65]) == "�A", "utf8 unpaired high surrogate")
+    check(d3d12_utf16_to_utf8([56832]) == "�", "utf8 unpaired low surrogate")
+    check(d3d12_utf16_to_utf8([65, 0, 66]) == "A", "utf8 NUL terminates")
+    check(d3d12_utf16_index_to_utf8_byte(u4, 2) == 4, "ime cursor byte after pair")
+    check(d3d12_utf16_index_to_utf8_byte(d3d12_utf8_to_utf16("aé"), 1) == 1, "ime cursor byte mid")
+    check(d3d12_utf16_index_to_utf8_byte(u1, 99) == 2, "ime cursor byte clamped")
+    // Clipboard newline conventions.
+    check(d3d12_clipboard_to_win("a\nb") == "a\r\nb", "clipboard LF to CRLF")
+    check(d3d12_clipboard_to_win("a\r\nb") == "a\r\nb", "clipboard CRLF kept")
+    check(d3d12_clipboard_from_win("a\r\nb\rc") == "a\nb\nc", "clipboard CRLF/CR to LF")
+    // Cursor shape -> IDC and zone -> shape, every edge/corner.
+    check(d3d12_cursor_idc(0) == 32512 and d3d12_cursor_idc(1) == 32649, "idc arrow/hand")
+    check(d3d12_cursor_idc(2) == 32513 and d3d12_cursor_idc(5) == 32646, "idc ibeam/sizeall")
+    check(d3d12_cursor_idc(3) == 32644 and d3d12_cursor_idc(4) == 32645, "idc resize h/v")
+    check(d3d12_cursor_idc(8) == 32642 and d3d12_cursor_idc(9) == 32643, "idc resize diagonals")
+    check(d3d12_cursor_idc(6) == 32514 and d3d12_cursor_idc(7) == 32515, "idc wait/cross")
+    check(d3d12_cursor_idc(99) == 32512, "idc unknown arrow")
+    check(d3d12_cursor_shape_for_zone(10) == 3 and d3d12_cursor_shape_for_zone(11) == 3, "zone left/right resize-h")
+    check(d3d12_cursor_shape_for_zone(12) == 4 and d3d12_cursor_shape_for_zone(15) == 4, "zone top/bottom resize-v")
+    check(d3d12_cursor_shape_for_zone(13) == 8 and d3d12_cursor_shape_for_zone(17) == 8, "zone tl/br nwse")
+    check(d3d12_cursor_shape_for_zone(14) == 9 and d3d12_cursor_shape_for_zone(16) == 9, "zone tr/bl nesw")
+    check(d3d12_cursor_shape_for_zone(2) == 0 and d3d12_cursor_shape_for_zone(1) == 0 and d3d12_cursor_shape_for_zone(0) == 0, "zone caption/client/outside arrow")
+    // IME composition model transitions.
+    var sc = d3d12_swapchain_empty()
+    check(d3d12_ime_active(sc) == false and d3d12_ime_preedit(sc) == "", "ime starts inactive")
+    d3d12_ime_apply(sc, 1, "", 0)
+    check(d3d12_ime_active(sc), "ime start active")
+    d3d12_ime_apply(sc, 2, "にほ", 3)
+    check(d3d12_ime_preedit(sc) == "にほ" and d3d12_ime_cursor(sc) == 3, "ime preedit + cursor")
+    d3d12_ime_apply(sc, 2, "éx", 1)
+    check(d3d12_ime_cursor(sc) == 0, "ime cursor snaps to utf8 boundary")
+    d3d12_ime_apply(sc, 3, "日本", 0)
+    check(d3d12_ime_preedit(sc) == "" and d3d12_ime_commit_take(sc) == "日本", "ime result commits")
+    check(d3d12_ime_commit_take(sc) == "", "ime commit drains once")
+    d3d12_ime_apply(sc, 3, "a", 0)
+    d3d12_ime_apply(sc, 3, "b", 0)
+    check(d3d12_ime_commit_take(sc) == "ab", "ime commits accumulate")
+    d3d12_ime_apply(sc, 4, "", 0)
+    check(d3d12_ime_active(sc) == false, "ime end inactive")
+    // Drag-from-maximized arm decision + restore geometry.
+    check(d3d12_max_drag_should_arm(2, true, false, true, true), "max caption press arms")
+    check(d3d12_max_drag_should_arm(2, true, true, true, true) == false, "max held no arm")
+    check(d3d12_max_drag_should_arm(11, true, false, true, true) == false, "max border no arm")
+    check(d3d12_max_drag_should_arm(2, true, false, true, false) == false, "not zoomed no arm")
+    check(d3d12_max_drag_should_arm(2, true, false, false, true) == false, "background no arm")
+    var out = make_array(4, 0)
+    d3d12_unmax_rect_into(960, 960, 0, 0, 1920, 800, 600, out)
+    check(out[0] == 560 and out[1] == 0 and out[2] == 1360 and out[3] == 600, "unmax grab proportion centre")
+    d3d12_unmax_rect_into(100, 100, 0, 0, 1920, 800, 600, out)
+    check(out[0] == 59 and out[2] == 859, "unmax grab proportion left")
+    // Keyboard sizing mapping + step.
+    check(d3d12_kbd_edge_for_arrow(37) == 10 and d3d12_kbd_edge_for_arrow(39) == 11, "kbd left/right edges")
+    check(d3d12_kbd_edge_for_arrow(38) == 12 and d3d12_kbd_edge_for_arrow(40) == 15, "kbd up/down edges")
+    check(d3d12_kbd_edge_for_arrow(13) == 0, "kbd non-arrow none")
+    check(d3d12_kbd_step(false) == 8 and d3d12_kbd_step(true) == 1, "kbd step coarse/fine")
+    // DPI suggested rect validation.
+    check(d3d12_dpi_suggest_valid(0, 0, 1600, 1000), "dpi suggest ok")
+    check(d3d12_dpi_suggest_valid(100, 0, 100, 100) == false, "dpi suggest empty rejected")
+    check(d3d12_dpi_suggest_valid(0, 0, 99999, 100) == false, "dpi suggest huge rejected")
+    // FFI fail-closed without a window/entry points.
+    check(d3d12_clipboard_set(sc, "x") == false, "clipboard set no window false")
+    check(d3d12_clipboard_get(sc) == "", "clipboard get no window empty")
+    check(d3d12_cursor_set(sc, 2) == false, "cursor set no window false")
+    check(d3d12_ime_set_caret(sc, 10, 10, 20) == false, "ime caret no window false")
+    check(sc.ime_caret_x == 10 and sc.ime_caret_h == 20, "ime caret stored for later")
+    return
+
+host_checks()
+
+// Segmented triangle lane (2026-12-31 icon visibility):
+// boundaries carry tri vertex ends, monotonic within count.
+check(gpu_segments_tri_valid([2], [1], [30], 1, 4, 2, 60), "segment tri valid")
+check(gpu_segments_tri_valid([2], [1], [61], 1, 4, 2, 60) == false, "segment tri past count rejected")
+check(gpu_segments_tri_valid([2, 3], [1, 2], [30, 12], 2, 4, 2, 60) == false, "segment tri backwards rejected")
+check(gpu_segments_tri_valid(make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0), "segment tri empty valid")
 
 println("velo-gpu PASS " + str(passed) + " checks, trace ops=" + str(len(dev.trace)))
