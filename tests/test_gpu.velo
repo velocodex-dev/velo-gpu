@@ -125,6 +125,13 @@ dfn drag_checks() -> Unit:
     check(d3d12_drag_kind_for_hit(2) == 2, "caption is move drag")
     check(d3d12_drag_kind_for_hit(10) == 1 and d3d12_drag_kind_for_hit(17) == 1, "borders are resize drag")
     check(d3d12_drag_kind_for_hit(1) == 0 and d3d12_drag_kind_for_hit(9) == 0 and d3d12_drag_kind_for_hit(20) == 0, "client/max/close not intercepted")
+    // GUI close lifecycle: WM_CLOSE/WM_DESTROY/WM_QUIT end
+    // the loop; SC_CLOSE (Alt+F4, system menu) too, with the
+    // reserved low nibble masked; size/move/min/max do not.
+    check(d3d12_close_message(16) and d3d12_close_message(2) and d3d12_close_message(18), "close/destroy/quit end loop")
+    check(not d3d12_close_message(5) and not d3d12_close_message(274) and not d3d12_close_message(512), "size/syscommand/mouse do not close")
+    check(d3d12_syscommand_close(61536) and d3d12_syscommand_close(61537), "SC_CLOSE masked")
+    check(not d3d12_syscommand_close(61440) and not d3d12_syscommand_close(61456) and not d3d12_syscommand_close(61472) and not d3d12_syscommand_close(61504), "SC_SIZE/MOVE/MINIMIZE/MAXIMIZE do not close")
     check(d3d12_drag_cursor_kind(10) == 1 and d3d12_drag_cursor_kind(15) == 2, "edge cursors we/ns")
     check(d3d12_drag_cursor_kind(13) == 3 and d3d12_drag_cursor_kind(16) == 4 and d3d12_drag_cursor_kind(2) == 0, "corner cursors diagonal, caption arrow")
     var out = make_array(4, 0)

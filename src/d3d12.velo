@@ -798,6 +798,27 @@ dfn d3d12_drag_kind_for_hit(hit: Int) -> Int:
         return 2
     return 0
 
+// Close lifecycle (GUI subsystem, no console): a message
+// that must end the app loop. WM_CLOSE 16 (close button via
+// SC_CLOSE, Alt+F4, taskbar Close), WM_DESTROY 2 and
+// WM_QUIT 18. Capture intercepts these and swallows them:
+// DefWindowProc would DestroyWindow immediately, under a
+// live swapchain, and never PostQuitMessage (the window
+// procedure is DefWindowProcA, pure Velo has no C callback),
+// so a GUI-subsystem process could outlive its window.
+// Instead input_closed is set, the frame loop exits, and
+// d3d12_swapchain_close releases D3D12 then destroys the
+// window exactly once. Pure, table-tested.
+dfn d3d12_close_message(message: Int) -> Bool:
+    return message == 16 or message == 2 or message == 18
+
+// WM_SYSCOMMAND close command: SC_CLOSE 0xF060, low nibble
+// reserved, so mask with 0xFFF0 like SC_SIZE/SC_MOVE.
+// Alt+F4 and the system-menu Close arrive here first;
+// intercepting it closes even if WM_CLOSE is never queued.
+dfn d3d12_syscommand_close(wparam: Int) -> Bool:
+    return (wparam & 65520) == 61536
+
 // Target outer window rect for a drag: anchor rect (at drag
 // start) adjusted by the cursor delta, written to out[0..3]
 // as l,t,r,b. Caption translates; each resize edge/corner
@@ -3267,6 +3288,27 @@ dfn _d12_capture_input(sc: D3d12Swapchain, msg: Ptr) -> Bool:
         message = @load_u32(@pfrombits(@pbits(msg) + 8))
         wparam = @load_u64(@pfrombits(@pbits(msg) + 16))
         lparam = @load_u64(@pfrombits(@pbits(msg) + 24))
+    if d3d12_close_message(message) or (message == 274 and d3d12_syscommand_close(wparam)):
+        // Close wins over every modal state (live drag,
+        // keyboard sizing, menu/dialog in the framework):
+        // cancel the drag, drop capture, set the quit flag
+        // and swallow, so DefWindowProc never destroys the
+        // window under the swapchain. window_frame then
+        // returns false, the app loop exits, and close
+        // releases D3D12 before DestroyWindow. This is the
+        // only quit path a GUI-subsystem exe has: there is
+        // no console whose close could end the process.
+        sc.input_closed = true
+        sc.drag_mode = 0
+        sc.drag_keyboard = false
+        sc.drag_max_pending = false
+        sc.drag_end_pending = false
+        sc.input_mouse_down = false
+        sc.host_log = sc.host_log + "close requested\n"
+        if sc.release_capture_fn != 0:
+            [unlock-memory-partial]:
+                @call_ptr(@pfrombits(sc.release_capture_fn))
+        return false
     if message == 160 and sc.drag_mode != 0 and sc.drag_keyboard == false:
         // WM_NCMOUSEMOVE during a drag: lParam is already
         // the cursor screen position (signed words). Record
@@ -3639,8 +3681,6 @@ dfn _d12_capture_input(sc: D3d12Swapchain, msg: Ptr) -> Bool:
             sc.dpi_suggest_b = _d12_r32s(rect_p, 12)
             sc.dpi_suggest_pending = true
             sc.input_resized = true
-    if message == 16 or message == 2 or message == 18:
-        sc.input_closed = true
     return true
 
 // Pump pending window messages and record input into the
@@ -3651,6 +3691,11 @@ dfn _d12_capture_input(sc: D3d12Swapchain, msg: Ptr) -> Bool:
 // survives the clear, mirroring x11_input_clear.
 dfn d3d12_poll_input(sc: D3d12Swapchain) -> Unit:
     _d12_pump_messages(sc)
+    if sc.input_closed:
+        // Quit is terminal: no drag initiation, resize or
+        // ResizeBuffers after close, so the loop exits this
+        // frame and cleanup runs on a quiescent swapchain.
+        return
     _d12_drag_poll_begin(sc)
     // Live drag: apply the cursor's target rect (or finish/
     // snap/cancel) before the sync, so this frame's logical
@@ -6186,6 +6231,11 @@ dfn _d12_present_quads_glyphs_image(sc: D3d12Swapchain, bg_r: Float, bg_g: Float
     return _d12_frame_end(sc)
 
 dfn d3d12_swapchain_close(sc: D3d12Swapchain) -> Unit:
+    // Idempotent: a second close (loop exit + app cleanup)
+    // must not double-release COM objects or re-destroy.
+    if sc.device == 0 and sc.hwnd == 0:
+        return
+    sc.input_closed = true
     if sc.fence != 0 and sc.fence_value > 0:
         _d12_wait_fence(sc, sc.fence_value)
     _d12_pump_messages(sc)
@@ -6236,3 +6286,17 @@ dfn d3d12_swapchain_close(sc: D3d12Swapchain) -> Unit:
         if destroy != 0:
             [unlock-memory-partial]:
                 @call_ptr(@pfrombits(destroy), sc.hwnd)
+        // Standard quit handshake: WM_QUIT for any message
+        // loop still pumping, so the GUI process terminates
+        // instead of lingering without a window.
+        var post_quit = _d12_sym(user32, "PostQuitMessage")
+        if post_quit != 0:
+            [unlock-memory-partial]:
+                @call_ptr(@pfrombits(post_quit), 0)
+    sc.hwnd = 0
+    sc.device = 0
+    sc.swapchain = 0
+    sc.swapchain3 = 0
+    sc.queue = 0
+    sc.fence = 0
+    sc.fence_event = 0
