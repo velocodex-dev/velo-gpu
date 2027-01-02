@@ -138,6 +138,9 @@ dfn drag_checks() -> Unit:
     check(d3d12_close_syskey(260, 115), "Alt+F4 closes")
     check(not d3d12_close_syskey(256, 115) and not d3d12_close_syskey(260, 116) and not d3d12_close_syskey(260, 27), "plain F4/Alt+F5/Alt+Esc do not close")
     check(d3d12_window_gone(12345, 0) and not d3d12_window_gone(12345, 1) and not d3d12_window_gone(0, 0), "IsWindow poll detects destroyed window only")
+    // Close log file is opt-in via VELO_CLOSE_LOG only.
+    check(d3d12_close_log_enabled("1") and d3d12_close_log_enabled("true") and d3d12_close_log_enabled("yes") and d3d12_close_log_enabled("on"), "VELO_CLOSE_LOG truthy enables log file")
+    check(not d3d12_close_log_enabled("") and not d3d12_close_log_enabled("0") and not d3d12_close_log_enabled("false") and not d3d12_close_log_enabled("off"), "VELO_CLOSE_LOG unset/off writes no log file")
     check(d3d12_drag_cursor_kind(10) == 1 and d3d12_drag_cursor_kind(15) == 2, "edge cursors we/ns")
     check(d3d12_drag_cursor_kind(13) == 3 and d3d12_drag_cursor_kind(16) == 4 and d3d12_drag_cursor_kind(2) == 0, "corner cursors diagonal, caption arrow")
     var out = make_array(4, 0)

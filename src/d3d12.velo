@@ -853,13 +853,26 @@ dfn d3d12_close_syskey(message: Int, vk: Int) -> Bool:
 dfn d3d12_window_gone(hwnd: Int, is_window: Int) -> Bool:
     return hwnd != 0 and is_window == 0
 
+// The close log file is opt-in diagnostics, not library
+// behaviour: a shipped app must not drop velo-close.log
+// into its working directory on every close. It is
+// written only when VELO_CLOSE_LOG is set to a truthy
+// value (1/true/yes/on). The in-memory host_log trail is
+// always kept; only the file write is gated. Pure model,
+// table-tested.
+dfn d3d12_close_log_enabled(value: Str) -> Bool:
+    return value == "1" or value == "true" or value == "yes" or value == "on"
+
 // Append one close-lifecycle line to velo-close.log in the
 // working directory (the exe folder on double-click, the
 // package folder under run.bat). A GUI-subsystem exe has
 // no console, so stdout diagnostics are invisible exactly
-// when they matter; this file is the evidence trail for a
-// Windows re-run. Rare events only, never per frame.
+// when they matter; with VELO_CLOSE_LOG=1 this file is the
+// evidence trail for a Windows re-run. Rare events only,
+// never per frame.
 dfn _d12_close_log(line: Str) -> Unit:
+    if not d3d12_close_log_enabled(env("VELO_CLOSE_LOG")):
+        return
     var prev = ""
     if file_exists("velo-close.log"):
         prev = read_file("velo-close.log")
