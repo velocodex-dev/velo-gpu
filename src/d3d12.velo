@@ -819,6 +819,111 @@ dfn d3d12_close_message(message: Int) -> Bool:
 dfn d3d12_syscommand_close(wparam: Int) -> Bool:
     return (wparam & 65520) == 61536
 
+// W2 root cause (velocodex-dev re-run 2027-01-02, W1 had no
+// effect): the close button and Alt+F4 never queue a
+// WM_CLOSE/SC_CLOSE for PeekMessage to intercept. Clicking
+// X posts WM_NCLBUTTONDOWN/UP with hit HTCLOSE (20);
+// DispatchMessage hands them to DefWindowProc, which SENDS
+// SC_CLOSE then WM_CLOSE synchronously to itself (the
+// window procedure IS DefWindowProcA) and destroys the
+// window inside that dispatch. Alt+F4 is the same: the
+// dispatched WM_SYSKEYDOWN (VK_F4 115) makes DefWindowProc
+// send SC_CLOSE synchronously. Sent messages bypass the
+// queue entirely, so capture never saw them, input_closed
+// stayed false, and the GUI process outlived its window.
+// Defence in depth, all three layers:
+//  1. intercept the queued triggers before dispatch:
+//     WM_NCLBUTTONDOWN/UP/DBLCLK hit HTCLOSE, and
+//     WM_SYSKEYDOWN VK_F4;
+//  2. poll IsWindow every frame: paths that still destroy
+//     inside a dispatch (system-menu Close in its modal
+//     loop, taskbar Close via SendMessage WM_CLOSE from
+//     another process) are caught the same frame the
+//     dispatch returns, before any present;
+//  3. after cleanup, ExitProcess guarantees termination
+//     even if a fence/release/DestroyWindow path wedges
+//     or the app loop somehow resumes.
+// Pure models, table-tested.
+dfn d3d12_close_hit(hit: Int) -> Bool:
+    return hit == 20
+
+dfn d3d12_close_syskey(message: Int, vk: Int) -> Bool:
+    return message == 260 and vk == 115
+
+dfn d3d12_window_gone(hwnd: Int, is_window: Int) -> Bool:
+    return hwnd != 0 and is_window == 0
+
+// Append one close-lifecycle line to velo-close.log in the
+// working directory (the exe folder on double-click, the
+// package folder under run.bat). A GUI-subsystem exe has
+// no console, so stdout diagnostics are invisible exactly
+// when they matter; this file is the evidence trail for a
+// Windows re-run. Rare events only, never per frame.
+dfn _d12_close_log(line: Str) -> Unit:
+    var prev = ""
+    if file_exists("velo-close.log"):
+        prev = read_file("velo-close.log")
+    write_file("velo-close.log", prev + line + "\n")
+    return
+
+// Single close-request path: terminal flag, cancel every
+// modal state, drop capture, log host + file. Idempotent:
+// repeat requests keep the first reason in the log.
+dfn _d12_close_request(sc: D3d12Swapchain, why: Str) -> Unit:
+    if sc.input_closed:
+        return
+    sc.input_closed = true
+    sc.drag_mode = 0
+    sc.drag_keyboard = false
+    sc.drag_max_pending = false
+    sc.drag_end_pending = false
+    sc.input_mouse_down = false
+    sc.host_log = sc.host_log + "close requested: " + why + "\n"
+    _d12_close_log("close requested: " + why)
+    if sc.release_capture_fn != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(sc.release_capture_fn))
+    return
+
+// Layer 2: if DefWindowProc destroyed the window inside a
+// dispatch (sent-message paths capture cannot see), the
+// handle stops being a window. Checked after every pump
+// and before present, so the loop exits the same frame.
+dfn _d12_check_window_alive(sc: D3d12Swapchain) -> Unit:
+    if sc.input_closed or sc.hwnd == 0:
+        return
+    var user32 = @dlopen("user32.dll")
+    if _d12_bits(user32) == 0:
+        return
+    var is_window = _d12_sym(user32, "IsWindow")
+    if is_window == 0:
+        return
+    var alive = 0
+    [unlock-memory-partial]:
+        alive = _d12_u32(@call_ptr(@pfrombits(is_window), sc.hwnd))
+    if d3d12_window_gone(sc.hwnd, alive):
+        _d12_close_request(sc, "window destroyed by DefWindowProc (sent-message close)")
+    return
+
+// Layer 3: guaranteed termination after cleanup on a
+// user-close path. A GUI-subsystem process with no window
+// and no console must not linger in Task Manager; if the
+// app loop, a COM release or a stray pump somehow resumes,
+// ExitProcess ends it. No-op off Windows (dlopen fails),
+// so Linux tests calling close on an empty swapchain are
+// unaffected. Public wrapper for apps whose main loop has
+// returned and printed its final diagnostics.
+dfn d3d12_exit_process() -> Unit:
+    _d12_close_log("exit process")
+    var kernel32 = @dlopen("kernel32.dll")
+    if _d12_bits(kernel32) == 0:
+        return
+    var exit_fn = _d12_sym(kernel32, "ExitProcess")
+    if exit_fn != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(exit_fn), 0)
+    return
+
 // Target outer window rect for a drag: anchor rect (at drag
 // start) adjusted by the cursor delta, written to out[0..3]
 // as l,t,r,b. Caption translates; each resize edge/corner
@@ -3288,6 +3393,17 @@ dfn _d12_capture_input(sc: D3d12Swapchain, msg: Ptr) -> Bool:
         message = @load_u32(@pfrombits(@pbits(msg) + 8))
         wparam = @load_u64(@pfrombits(@pbits(msg) + 16))
         lparam = @load_u64(@pfrombits(@pbits(msg) + 24))
+    if (message == 161 or message == 162 or message == 163) and d3d12_close_hit(wparam & 65535):
+        // Layer 1a: X button. Swallow the nonclient press
+        // itself; dispatching it lets DefWindowProc send
+        // SC_CLOSE/WM_CLOSE synchronously and destroy the
+        // window where capture can never see it (W2).
+        _d12_close_request(sc, "close button HTCLOSE")
+        return false
+    if d3d12_close_syskey(message, wparam & 65535):
+        // Layer 1b: Alt+F4, same sent-message trap.
+        _d12_close_request(sc, "Alt+F4")
+        return false
     if d3d12_close_message(message) or (message == 274 and d3d12_syscommand_close(wparam)):
         // Close wins over every modal state (live drag,
         // keyboard sizing, menu/dialog in the framework):
@@ -3298,16 +3414,7 @@ dfn _d12_capture_input(sc: D3d12Swapchain, msg: Ptr) -> Bool:
         // releases D3D12 before DestroyWindow. This is the
         // only quit path a GUI-subsystem exe has: there is
         // no console whose close could end the process.
-        sc.input_closed = true
-        sc.drag_mode = 0
-        sc.drag_keyboard = false
-        sc.drag_max_pending = false
-        sc.drag_end_pending = false
-        sc.input_mouse_down = false
-        sc.host_log = sc.host_log + "close requested\n"
-        if sc.release_capture_fn != 0:
-            [unlock-memory-partial]:
-                @call_ptr(@pfrombits(sc.release_capture_fn))
+        _d12_close_request(sc, "queued close message " + str(message))
         return false
     if message == 160 and sc.drag_mode != 0 and sc.drag_keyboard == false:
         // WM_NCMOUSEMOVE during a drag: lParam is already
@@ -3691,6 +3798,7 @@ dfn _d12_capture_input(sc: D3d12Swapchain, msg: Ptr) -> Bool:
 // survives the clear, mirroring x11_input_clear.
 dfn d3d12_poll_input(sc: D3d12Swapchain) -> Unit:
     _d12_pump_messages(sc)
+    _d12_check_window_alive(sc)
     if sc.input_closed:
         // Quit is terminal: no drag initiation, resize or
         // ResizeBuffers after close, so the loop exits this
@@ -3813,6 +3921,11 @@ dfn _d12_bind_rtv(sc: D3d12Swapchain, rtv: Int, clear: Bool) -> Unit:
 // the now-final physical size.
 dfn _d12_list_begin(sc: D3d12Swapchain) -> Bool:
     _d12_pump_messages(sc)
+    _d12_check_window_alive(sc)
+    if sc.input_closed:
+        // Close landed during the previous present/pump:
+        // never record or present into a destroyed window.
+        return false
     // never reset the allocator while earlier work may still run
     if sc.fence_value > 0:
         if _d12_wait_fence(sc, sc.fence_value) == false:
@@ -6235,6 +6348,8 @@ dfn d3d12_swapchain_close(sc: D3d12Swapchain) -> Unit:
     // must not double-release COM objects or re-destroy.
     if sc.device == 0 and sc.hwnd == 0:
         return
+    var user_close = sc.input_closed
+    _d12_close_log("swapchain_close: cleanup start user_close=" + str(user_close))
     sc.input_closed = true
     if sc.fence != 0 and sc.fence_value > 0:
         _d12_wait_fence(sc, sc.fence_value)
@@ -6300,3 +6415,7 @@ dfn d3d12_swapchain_close(sc: D3d12Swapchain) -> Unit:
     sc.queue = 0
     sc.fence = 0
     sc.fence_event = 0
+    _d12_close_log("swapchain_close: cleanup done")
+    if user_close:
+        d3d12_exit_process()
+    return

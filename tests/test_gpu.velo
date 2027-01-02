@@ -132,6 +132,12 @@ dfn drag_checks() -> Unit:
     check(not d3d12_close_message(5) and not d3d12_close_message(274) and not d3d12_close_message(512), "size/syscommand/mouse do not close")
     check(d3d12_syscommand_close(61536) and d3d12_syscommand_close(61537), "SC_CLOSE masked")
     check(not d3d12_syscommand_close(61440) and not d3d12_syscommand_close(61456) and not d3d12_syscommand_close(61472) and not d3d12_syscommand_close(61504), "SC_SIZE/MOVE/MINIMIZE/MAXIMIZE do not close")
+    // W2: sent-message close triggers intercepted queued.
+    check(d3d12_close_hit(20), "HTCLOSE closes")
+    check(not d3d12_close_hit(2) and not d3d12_close_hit(8) and not d3d12_close_hit(9) and not d3d12_close_hit(1), "caption/min/max/client do not close")
+    check(d3d12_close_syskey(260, 115), "Alt+F4 closes")
+    check(not d3d12_close_syskey(256, 115) and not d3d12_close_syskey(260, 116) and not d3d12_close_syskey(260, 27), "plain F4/Alt+F5/Alt+Esc do not close")
+    check(d3d12_window_gone(12345, 0) and not d3d12_window_gone(12345, 1) and not d3d12_window_gone(0, 0), "IsWindow poll detects destroyed window only")
     check(d3d12_drag_cursor_kind(10) == 1 and d3d12_drag_cursor_kind(15) == 2, "edge cursors we/ns")
     check(d3d12_drag_cursor_kind(13) == 3 and d3d12_drag_cursor_kind(16) == 4 and d3d12_drag_cursor_kind(2) == 0, "corner cursors diagonal, caption arrow")
     var out = make_array(4, 0)
